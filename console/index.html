@@ -686,8 +686,7 @@
       </div>
 
       <p class="tip-line">
-        直接用大白话告诉 Agent：<strong>在某群检测到某关键词后，如何传参、调用什么接口、取什么返回值发回群里</strong>，无需写死代码。
-      </p>
+        由当前 Agent 阅读消息、理解上下文并直接回复。</p>
 
       <div class="tab-bar" id="exampleTabs">
         <div class="tab-thumb" id="exampleThumb"></div>
@@ -718,7 +717,7 @@
           </span>
           <div>
             <div class="acc-title">自定义指令生成器</div>
-            <div class="acc-sub">自定义群名、关键词、接口传参或性格语气</div>
+            <div class="acc-sub">自定义群名、关键词或回复语气</div>
           </div>
         </div>
         <div class="acc-right">
@@ -731,40 +730,21 @@
       <div class="acc-panel">
         <div class="acc-inner">
           <div class="acc-body">
-            <div class="seg-wrap" id="segWrap" data-active="api">
-              <div class="seg-thumb"></div>
-              <button class="seg-btn active" type="button" data-tab="api">接口联动</button>
-              <button class="seg-btn" type="button" data-tab="chat">日常值班</button>
-            </div>
-
             <div class="form-grid">
               <div class="field">
                 <label>监听群名（点右侧按钮直接切换企微窗口）</label>
                 <div class="input-row">
-                  <input class="input" id="fGroup" list="chatDatalist" value="今日打卡" placeholder="输入或选择群名" />
+                  <input class="input" id="fGroup" list="chatDatalist" value="" placeholder="输入或选择群名" />
                   <datalist id="chatDatalist"></datalist>
                   <button class="btn" id="btnSwitchInputGroup" type="button">切换企微</button>
                 </div>
               </div>
               <div class="field">
-                <label>唤醒词 / 起名（留空默认 @自己 或喊名字）</label>
-                <input class="input" id="fTrigger" placeholder="如：验证码、小助" />
+                <label>额外唤醒词（可选）</label>
+                <input class="input" id="fTrigger" placeholder="如：小助" />
               </div>
 
-              <div class="field api-only">
-                <label>提取什么参数</label>
-                <input class="input" id="fParam" value="手机号" placeholder="如：手机号、订单号" />
-              </div>
-              <div class="field api-only">
-                <label>调用哪个接口</label>
-                <input class="input" id="fApi" value="xxxx/xxxx" placeholder="如：https://api.example.com/code?phone={手机号}" />
-              </div>
-              <div class="field full api-only">
-                <label>取什么返回值发回群里</label>
-                <input class="input" id="fReturn" value="取返回值里的 code 字段发过去" />
-              </div>
-
-              <div class="field chat-only" style="display:none;">
+              <div class="field">
                 <label>性格与语气</label>
                 <select id="fTone">
                   <option value="自然风趣、简短机灵">自然风趣 · 简短机灵</option>
@@ -774,9 +754,9 @@
                   <option value="尽量模仿我平时的说话习惯">模仿本人 · 无感代班</option>
                 </select>
               </div>
-              <div class="field chat-only" style="display:none;">
+              <div class="field">
                 <label>附加规则（可选）</label>
-                <input class="input" id="fExtra" placeholder="如：需要写 HTML 工具时可直接发群" />
+                <input class="input" id="fExtra" placeholder="如：尽量用一句话回复" />
               </div>
             </div>
 
@@ -852,40 +832,18 @@
   <script>
     const CHECK_SVG = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`;
 
-    const EXAMPLES = [
-      {
-        id: "sms",
-        label: "验证码查接口",
-        flow: "关键词触发 → 提取手机号 → 调用接口 → 取 code 发群",
-        prompt: (g) => `监听「${g}」群：有人说“验证码”并且说了一个手机号，你就提取手机号作为参数去调用 xxxx/xxxx 接口，取返回值里的 code 字段给他发过去。`
-      },
-      {
-        id: "order",
-        label: "查订单 / 工单",
-        flow: "关键词触发 → 提取单号 → 请求查询 API → 3 行摘要回复",
-        prompt: (g) => `监听「${g}」群：有人说“查订单”并带了订单号时，提取订单号调用内部查询接口，取出 status、amount 和更新时间，整理成 3 行发回群里。`
-      },
-      {
-        id: "persona",
-        label: "起名与性格值班",
-        flow: "喊外号或 @我 → 按设定语气回复 → 随时说停就停",
-        prompt: (g) => `监听「${g}」群：你在群里叫“小助”，有人喊“小助”或 @我（或提到我名字）时，用幽默简短、靠谱同事的语气自然回复；我说“停了”就立刻停止。`
-      },
-      {
-        id: "tool",
-        label: "现场写工具发群",
-        flow: "收到需求 → 写单文件 HTML → send-file 直发群",
-        prompt: (g) => `监听「${g}」群：有人 @我 让我写网页小工具或小游戏时，当场写好单文件 HTML 并直接发进群（仅允许发送你当场新写的文件）。`
-      }
-    ];
+    const EXAMPLES = ["自然简短","幽默轻松","专业清晰","温和耐心"].map(tone => ({
+      label: tone, flow: "收到新消息 → 当前 Agent 回复 → 继续监听",
+      prompt: g => `请你直接监听并自动回复企业微信「${g}」，语气${tone}。回复后继续监听，直到我叫停。`
+    }));
 
     const state = {
       connected: false,
       baseDir: "",
-      activeGroup: "今日打卡",
+      activeGroup: "",
       chatList: [],
       exampleIdx: 0,
-      builderTab: "api",
+
       switching: false
     };
 
@@ -982,7 +940,7 @@
     function renderExampleContent(animate) {
       const ex = EXAMPLES[state.exampleIdx];
       const stage = $("exampleStage");
-      const g = state.activeGroup || "今日打卡";
+      const g = state.activeGroup || "当前会话";
       if (!animate) {
         $("examplePrompt").textContent = ex.prompt(g);
         $("exampleFlow").textContent = ex.flow;
@@ -1000,21 +958,14 @@
     /* Builder Prompt */
     function buildPrompt() {
       const prefix = state.baseDir
-        ? `读取 ${state.baseDir}/AGENT_START.md 并先检查权限。\n`
-        : `先读取工具包里的 AGENT_START.md 并检查权限。\n`;
-      const group = ($("fGroup").value || state.activeGroup || "今日打卡").trim();
+        ? `读取 ${state.baseDir}/SKILL.md 并先检查权限。\n`
+        : `先读取工具包里的 SKILL.md 并检查权限。\n`;
+      const group = ($("fGroup").value || state.activeGroup || "当前会话").trim();
       const trigger = ($("fTrigger").value || "").trim();
-      const when = trigger ? `检测到关键词或称呼「${trigger}」时` : `有人 @我 或提到我名字时`;
-
-      if (state.builderTab === "api") {
-        const param = ($("fParam").value || "手机号").trim();
-        const api = ($("fApi").value || "xxxx/xxxx").trim();
-        const ret = ($("fReturn").value || "取 code 字段发过去").trim();
-        return `${prefix}后台监听企业微信「${group}」群：当${when}，提取「${param}」作为参数调用 ${api} 接口，${ret}。我说停了就立刻停止。`;
-      }
+      const when = trigger ? `有人 @我、喊库库或提到「${trigger}」时` : "有人 @我 或喊库库时";
       const tone = $("fTone").value;
       const extra = ($("fExtra").value || "").trim();
-      return `${prefix}后台监听企业微信「${group}」群：当${when}，用「${tone}」的语气回复。${extra ? extra + "。" : ""}我说停了就立刻停止。`;
+      return `${prefix}后台监听企业微信「${group}」群：当${when}，用「${tone}」的语气由你直接自动回复。${extra ? extra + "。" : ""}我说停了就立刻停止。`;
     }
 
     function updatePreview() {
@@ -1194,7 +1145,7 @@
       $("topStatus").textContent = "静态预览";
       $("watchCountLabel").textContent = "离线静态模式";
       $("watchList").innerHTML = `<div class="watch-empty"><span>通过 run.sh / run.bat console 启动本地服务后，可实时查看监听列表并后台切换群聊</span></div>`;
-      renderGroupControls(["今日打卡", "研发群"], state.activeGroup);
+      renderGroupControls([], state.activeGroup);
       setPill("livePill", "静态模式", "warn");
     }
 
@@ -1263,18 +1214,7 @@
       });
     });
 
-    $("segWrap").addEventListener("click", (e) => {
-      const btn = e.target.closest(".seg-btn");
-      if (!btn) return;
-      state.builderTab = btn.dataset.tab;
-      $("segWrap").dataset.active = state.builderTab;
-      $("segWrap").querySelectorAll(".seg-btn").forEach(b => b.classList.toggle("active", b === btn));
-      document.querySelectorAll(".api-only").forEach(el => el.style.display = state.builderTab === "api" ? "flex" : "none");
-      document.querySelectorAll(".chat-only").forEach(el => el.style.display = state.builderTab === "chat" ? "flex" : "none");
-      updatePreview();
-    });
-
-    ["fGroup", "fTrigger", "fParam", "fApi", "fReturn", "fTone", "fExtra"].forEach(id => {
+    ["fGroup", "fTrigger", "fTone", "fExtra"].forEach(id => {
       $(id).addEventListener("input", updatePreview);
     });
 
@@ -1284,7 +1224,7 @@
 
     $("btnCopyExample").addEventListener("click", (e) => {
       const ex = EXAMPLES[state.exampleIdx];
-      copyText(ex.prompt(state.activeGroup || "今日打卡"), e.currentTarget);
+      copyText(ex.prompt(state.activeGroup || "当前会话"), e.currentTarget);
     });
     $("btnCopyBuilt").addEventListener("click", (e) => copyText(buildPrompt(), e.currentTarget));
     $("btnRefresh").addEventListener("click", () => runDoctor(false));
