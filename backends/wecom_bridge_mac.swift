@@ -1145,7 +1145,7 @@ func runWatch(pid: pid_t, targetGroups: [String]) -> Never {
 
             let lower = trimmed.lowercased()
             let matched: Bool
-            if (isDM && !dmRequireMentions) || mentions.isEmpty {
+            if isDM ? (!dmRequireMentions || mentions.isEmpty) : trimmed.contains("库库") {
                 matched = true
             } else {
                 matched = mentions.contains { lower.contains($0.lowercased()) }

@@ -705,8 +705,7 @@ function Invoke-Watch($targetGroups) {
             $txt = ([string]$m.text).Trim()
             if (-not $txt) { continue }
             $lower = $txt.ToLowerInvariant()
-            # Built-in default wake keyword documented in AGENT_START.md
-            $matched = ($isDM -and -not $dmRequireMentions) -or ($mentions.Count -eq 0)
+            $matched = ($isDM -and ((-not $dmRequireMentions) -or ($mentions.Count -eq 0))) -or ((-not $isDM) -and $txt.Contains("库库"))
             if (-not $matched) {
                 foreach ($kw in $mentions) {
                     if ($lower.Contains($kw.ToLowerInvariant())) { $matched = $true; break }
