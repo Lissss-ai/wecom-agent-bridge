@@ -1066,6 +1066,13 @@ func runDoctor() -> Never {
     exit(ready ? 0 : 2)
 }
 
+func groupWake(_ text: String, _ name: String) -> Bool {
+    if text.contains("库库") { return true }
+    guard !name.isEmpty else { return false }
+    let pattern = "[@＠]" + NSRegularExpression.escapedPattern(for: name) + #"(?=$|[\s\p{P}\u200B])"#
+    return text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+}
+
 func runWatch(pid: pid_t, targetGroups: [String]) -> Never {
     let mentionsRaw = argValue("--mentions") ?? ""
     let mentions = mentionsRaw.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
@@ -1145,7 +1152,7 @@ func runWatch(pid: pid_t, targetGroups: [String]) -> Never {
 
             let lower = trimmed.lowercased()
             let matched: Bool
-            if isDM ? (!dmRequireMentions || mentions.isEmpty) : trimmed.contains("库库") {
+            if isDM ? (!dmRequireMentions || mentions.isEmpty) : groupWake(trimmed, selfName) {
                 matched = true
             } else {
                 matched = mentions.contains { lower.contains($0.lowercased()) }
@@ -1216,6 +1223,10 @@ func selfTest() {
         ("lost anchor", additions(old, keys(["新"])).isEmpty),
         ("unstable", unstable([msg(true)], [msg(false)])),
         ("no replay", additions([msg(true).key], [msg(false).key]).isEmpty),
+        ("mention", groupWake("@小明 你好", "小明")),
+        ("other", !groupWake("@小明哥 你好", "小明")),
+        ("default", groupWake("库库在吗", "")),
+        ("bare", !groupWake("小明", "小明")),
         ("manual", !confirmed(msg(true), msg(true), selfName: "")),
         ("unknown", !confirmed(msg(nil), msg(nil), selfName: "")),
         ("flip", !confirmed(msg(true), msg(false), selfName: "")),

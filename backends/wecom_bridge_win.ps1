@@ -603,6 +603,7 @@ function Invoke-Watch($targetGroups) {
     $mentionsRaw = Get-ArgValue "--mentions" ""
     $mentions = @($mentionsRaw -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_.Length -gt 0 })
     $selfName = Get-ArgValue "--self-name" ""
+    $selfPattern = '[@＠]' + [regex]::Escape($selfName) + '(?=$|[\s\p{P}\u200B])' 
     $stateFile = Get-ArgValue "--state-file" ""
     $pollMs = [int](Get-ArgValue "--poll-ms" "400")
     $dmRequireMentions = $ScriptArgs -contains "--dm-require-mentions"
@@ -705,7 +706,7 @@ function Invoke-Watch($targetGroups) {
             $txt = ([string]$m.text).Trim()
             if (-not $txt) { continue }
             $lower = $txt.ToLowerInvariant()
-            $matched = ($isDM -and ((-not $dmRequireMentions) -or ($mentions.Count -eq 0))) -or ((-not $isDM) -and $txt.Contains("库库"))
+            $matched = ($isDM -and ((-not $dmRequireMentions) -or ($mentions.Count -eq 0))) -or ((-not $isDM) -and ($txt.Contains("库库") -or ($selfName -and ($txt -match $selfPattern))))
             if (-not $matched) {
                 foreach ($kw in $mentions) {
                     if ($lower.Contains($kw.ToLowerInvariant())) { $matched = $true; break }
