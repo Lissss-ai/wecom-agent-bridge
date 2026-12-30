@@ -1,8 +1,8 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-  Windows UI Automation backend for WeCom (企业微信 / WXWork.exe) — v2.3.1
-  Zero third-party dependencies: uses built-in .NET UIAutomationClient + WinForms.
+  Windows UI Automation + WinRT OCR fallback backend for WeCom (企业微信 / WXWork.exe) — v2.4.0
+  Zero third-party dependencies: uses built-in .NET UIAutomationClient + WinForms + Windows.Media.Ocr.
   Supports: doctor, status, stop, read, switch-group, send, send-file, watch, reply-and-watch, optional --webhook.
 #>
 
@@ -15,9 +15,11 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Net.Http
 
-Add-Type @"
+Add-Type -ReferencedAssemblies @("System.Drawing") -TypeDefinition @"
 using System;
 using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -32,6 +34,17 @@ public class WinInfo {
     public int Y;
     public int Width;
     public int Height;
+}
+
+public class WeComLayout {
+    public int Width;
+    public int Height;
+    public int ChatLeft;
+    public int ChatRight;
+    public int HeaderBottom;
+    public int MsgBottom;
+    public long MsgAreaHash;
+    public bool IsBlank;
 }
 
 public static class Win32Helper {
@@ -60,14 +73,27 @@ public static class Win32Helper {
     [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo);
     [DllImport("user32.dll", SetLastError = true)] public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll", SetLastError = true)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
+    [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
 
     public const uint WM_GETOBJECT = 0x003D;
     public const uint WM_KEYDOWN = 0x0100;
     public const uint WM_KEYUP   = 0x0101;
     public const int  VK_RETURN  = 0x0D;
     public const uint SMTO_ABORTIFHUNG = 0x0002;
+    public const uint PW_RENDERFULLCONTENT = 0x00000002;
     public const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
     public const uint MOUSEEVENTF_LEFTUP   = 0x0004;
+
+    public static void EnableDpiAwareness() {
+        try {
+            if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return;
+        } catch {}
+        try {
+            SetProcessDPIAware();
+        } catch {}
+    }
 
     private static bool ContainsPid(int[] pids, int target) {
         if (pids == null) return false;
@@ -143,6 +169,236 @@ public static class Win32Helper {
         }
     }
 
+    private static bool IsBitmapAllBlack(Bitmap bmp) {
+        int w = bmp.Width;
+        int h = bmp.Height;
+        if (w < 40 || h < 40) return true;
+        int stepX = Math.Max(1, w / 8);
+        int stepY = Math.Max(1, h / 6);
+        for (int y = stepY; y < h - stepY; y += stepY) {
+            for (int x = stepX; x < w - stepX; x += stepX) {
+                Color c = bmp.GetPixel(x, y);
+                if (c.R > 3 || c.G > 3 || c.B > 3) return false;
+            }
+        }
+        return true;
+    }
+
+    public static Bitmap CaptureWindowBitmap(IntPtr hWnd) {
+        if (hWnd == IntPtr.Zero) return null;
+        RECT rc;
+        if (!GetWindowRect(hWnd, out rc)) return null;
+        int w = rc.Right - rc.Left;
+        int h = rc.Bottom - rc.Top;
+        if (w < 100 || h < 100 || w > 8000 || h > 5000) return null;
+
+        Bitmap bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+        bool ok = false;
+        using (Graphics g = Graphics.FromImage(bmp)) {
+            IntPtr hdc = g.GetHdc();
+            try {
+                ok = PrintWindow(hWnd, hdc, PW_RENDERFULLCONTENT);
+            } finally {
+                g.ReleaseHdc(hdc);
+            }
+        }
+        if (!ok || IsBitmapAllBlack(bmp)) {
+            using (Graphics g2 = Graphics.FromImage(bmp)) {
+                IntPtr hdc2 = g2.GetHdc();
+                try {
+                    ok = PrintWindow(hWnd, hdc2, 0);
+                } finally {
+                    g2.ReleaseHdc(hdc2);
+                }
+            }
+        }
+        if (!ok || IsBitmapAllBlack(bmp)) {
+            bmp.Dispose();
+            return null;
+        }
+        return bmp;
+    }
+
+    public static Bitmap CropBitmap(Bitmap src, int x, int y, int w, int h) {
+        if (src == null) return null;
+        int cx = Math.Max(0, Math.Min(x, src.Width - 1));
+        int cy = Math.Max(0, Math.Min(y, src.Height - 1));
+        int cw = Math.Max(1, Math.Min(w, src.Width - cx));
+        int ch = Math.Max(1, Math.Min(h, src.Height - cy));
+        Rectangle rect = new Rectangle(cx, cy, cw, ch);
+        return src.Clone(rect, PixelFormat.Format32bppArgb);
+    }
+
+    private static int GetLum(byte[] buf, int stride, int x, int y) {
+        int idx = y * stride + x * 4;
+        return (buf[idx] + buf[idx + 1] * 2 + buf[idx + 2]) >> 2;
+    }
+
+    public static WeComLayout AnalyzeLayout(Bitmap bmp) {
+        WeComLayout lay = new WeComLayout();
+        if (bmp == null) { lay.IsBlank = true; return lay; }
+        int w = bmp.Width;
+        int h = bmp.Height;
+        lay.Width = w;
+        lay.Height = h;
+
+        BitmapData bd = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+        int stride = bd.Stride;
+        byte[] buf = new byte[stride * h];
+        Marshal.Copy(bd.Scan0, buf, 0, buf.Length);
+        bmp.UnlockBits(bd);
+
+        int minLum = 255, maxLum = 0;
+        for (int y = h / 6; y < (h * 5) / 6; y += Math.Max(8, h / 12)) {
+            for (int x = w / 6; x < (w * 5) / 6; x += Math.Max(8, w / 12)) {
+                int l = GetLum(buf, stride, x, y);
+                if (l < minLum) minLum = l;
+                if (l > maxLum) maxLum = l;
+            }
+        }
+        lay.IsBlank = (maxLum - minLum < 4);
+
+        // 1. Detect vertical divider between left chat sidebar and chat pane
+        int chatLeft = (int)(w * 0.28);
+        int bestXScore = 0;
+        int xStart = Math.Max(180, (int)(w * 0.16));
+        int xEnd = Math.Min(w - 300, (int)(w * 0.42));
+        int ySampleTop = Math.Max(40, (int)(h * 0.12));
+        int ySampleBot = Math.Min(h - 40, (int)(h * 0.88));
+        for (int x = xStart; x < xEnd; x++) {
+            int uniformHits = 0;
+            int total = 0;
+            int sumL = 0, sumM = 0, sumR = 0;
+            for (int y = ySampleTop; y < ySampleBot; y += 10) {
+                int lm = GetLum(buf, stride, x, y);
+                int ll = GetLum(buf, stride, x - 3, y);
+                int lr = GetLum(buf, stride, x + 3, y);
+                sumL += ll; sumM += lm; sumR += lr;
+                if (lm + 4 < ll && lm + 4 < lr) uniformHits++;
+                total++;
+            }
+            if (total > 0 && uniformHits * 100 / total >= 65) {
+                int score = uniformHits * 10 + Math.Abs((sumL - sumR) / total);
+                if (score > bestXScore) {
+                    bestXScore = score;
+                    chatLeft = x;
+                }
+            }
+        }
+        lay.ChatLeft = chatLeft;
+
+        // 2. Detect optional right drawer divider (group members / announcement pane)
+        int chatRight = w - 10;
+        int bestRScore = 0;
+        int rxStart = (int)(w * 0.68);
+        int rxEnd = (int)(w * 0.88);
+        for (int x = rxStart; x < rxEnd; x++) {
+            int hits = 0, total = 0;
+            for (int y = ySampleTop; y < ySampleBot; y += 12) {
+                int lm = GetLum(buf, stride, x, y);
+                int ll = GetLum(buf, stride, x - 3, y);
+                int lr = GetLum(buf, stride, x + 3, y);
+                if (lm + 4 < ll && lm + 4 < lr) hits++;
+                total++;
+            }
+            if (total > 0 && hits * 100 / total >= 70) {
+                if (hits > bestRScore) { bestRScore = hits; chatRight = x - 2; }
+            }
+        }
+        lay.ChatRight = chatRight;
+
+        // 3. Detect header bottom divider
+        int headerBot = Math.Max(48, (int)(h * 0.07));
+        int bestHScore = 0;
+        int hyStart = Math.Max(36, (int)(h * 0.04));
+        int hyEnd = Math.Min(120, (int)(h * 0.13));
+        int cx1 = Math.Min(w - 16, chatLeft + 24);
+        int cx2 = Math.Min(w - 4, Math.Max(cx1 + 10, chatRight - 24));
+        for (int y = hyStart; y < hyEnd; y++) {
+            int hits = 0, total = 0;
+            for (int x = cx1; x < cx2; x += 10) {
+                int ym = GetLum(buf, stride, x, y);
+                int yu = GetLum(buf, stride, x, y - 3);
+                int yd = GetLum(buf, stride, x, y + 3);
+                if (ym + 4 < yu && ym + 4 < yd) hits++;
+                total++;
+            }
+            if (total > 0 && hits * 100 / total >= 70) {
+                if (hits > bestHScore) { bestHScore = hits; headerBot = y; }
+            }
+        }
+        lay.HeaderBottom = headerBot;
+
+        // 4. Detect input-box top divider (message area bottom)
+        int msgBot = (int)(h * 0.78);
+        int bestMScore = 0;
+        int myStart = (int)(h * 0.56);
+        int myEnd = (int)(h * 0.89);
+        for (int y = myStart; y < myEnd; y++) {
+            int hits = 0, total = 0;
+            for (int x = cx1; x < cx2; x += 10) {
+                int ym = GetLum(buf, stride, x, y);
+                int yu = GetLum(buf, stride, x, y - 3);
+                int yd = GetLum(buf, stride, x, y + 3);
+                if (ym + 4 < yu && ym + 4 < yd) hits++;
+                total++;
+            }
+            if (total > 0 && hits * 100 / total >= 70) {
+                if (hits > bestMScore) { bestMScore = hits; msgBot = y; }
+            }
+        }
+        lay.MsgBottom = msgBot;
+
+        // 5. Fast FNV-1a 64-bit pixel hash over message area for zero-OCR idle polling
+        ulong hash = 14695981039346656037UL;
+        int hx1 = Math.Max(0, chatLeft + 10);
+        int hx2 = Math.Min(w - 1, chatRight - 10);
+        int hy1 = Math.Max(0, headerBot + 8);
+        int hy2 = Math.Min(h - 1, msgBot - 8);
+        for (int y = hy1; y < hy2; y += 6) {
+            int rowOff = y * stride;
+            for (int x = hx1; x < hx2; x += 6) {
+                int idx = rowOff + x * 4;
+                // Quantize slightly (>> 2) to ignore minor GPU dithering noise
+                ulong px = (ulong)((buf[idx] >> 2) | ((buf[idx + 1] >> 2) << 6) | ((buf[idx + 2] >> 2) << 12));
+                hash ^= px;
+                hash *= 1099511628211UL;
+            }
+        }
+        lay.MsgAreaHash = unchecked((long)hash);
+        return lay;
+    }
+
+    public static string ClassifyBubbleBg(Bitmap bmp, int rx, int ry, int rw, int rh) {
+        if (bmp == null) return "other";
+        int blueHits = 0, whiteHits = 0, bgHits = 0, samples = 0;
+        int x1 = Math.Max(1, rx - 4);
+        int x2 = Math.Min(bmp.Width - 2, rx + rw + 4);
+        int y1 = Math.Max(1, ry - 3);
+        int y2 = Math.Min(bmp.Height - 2, ry + rh + 3);
+        int stepX = Math.Max(3, (x2 - x1) / 8);
+        int[] ys = new int[] { y1, y2, (y1 + y2) / 2 };
+        for (int yi = 0; yi < ys.Length; yi++) {
+            int yy = ys[yi];
+            for (int xx = x1; xx <= x2; xx += stepX) {
+                Color c = bmp.GetPixel(xx, yy);
+                samples++;
+                if ((c.B > c.R + 12 && c.B > 150 && c.G > 120) || (c.B > c.R + 18 && c.B > 85)) {
+                    blueHits++;
+                } else if (c.R > 247 && c.G > 247 && c.B > 247) {
+                    whiteHits++;
+                } else if (Math.Abs(c.R - c.G) <= 6 && Math.Abs(c.G - c.B) <= 6 && c.R >= 225 && c.R <= 246) {
+                    bgHits++;
+                }
+            }
+        }
+        if (samples == 0) return "other";
+        if (blueHits * 100 / samples >= 25) return "blue";
+        if (whiteHits * 100 / samples >= 30) return "white";
+        if (bgHits * 100 / samples >= 35) return "bg";
+        return "other";
+    }
+
     public static void LeftClick(int x, int y) {
         SetCursorPos(x, y);
         System.Threading.Thread.Sleep(30);
@@ -158,7 +414,9 @@ public static class Win32Helper {
 }
 "@
 
-$TOOL_VERSION = "2.3.1"
+[Win32Helper]::EnableDpiAwareness()
+
+$TOOL_VERSION = "2.4.0"
 $ScriptArgs = @($args)
 $cmd = if ($ScriptArgs.Length -gt 0) { [string]$ScriptArgs[0] } else { "doctor" }
 
@@ -609,10 +867,439 @@ function Get-ChatListNames([System.Windows.Automation.AutomationElement]$win) {
     return $names
 }
 
+# --- WinRT Native Offline OCR Fallback (Windows 10/11 built-in, zero third-party deps) ---
+$script:OcrInitialized = $false
+$script:OcrEngine = $null
+$script:OcrLanguage = $null
+$script:OcrInitError = $null
+$script:WinRtAsTaskGeneric = $null
+
+function Initialize-WinRtOcr {
+    if ($script:OcrInitialized) {
+        return [ordered]@{ ok = ($null -ne $script:OcrEngine); language = $script:OcrLanguage; error = $script:OcrInitError }
+    }
+    $script:OcrInitialized = $true
+    try {
+        Add-Type -AssemblyName System.Runtime.WindowsRuntime
+        $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
+        $null = [Windows.Media.Ocr.OcrResult, Windows.Foundation, ContentType = WindowsRuntime]
+        $null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType = WindowsRuntime]
+        $null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Foundation, ContentType = WindowsRuntime]
+        $null = [Windows.Graphics.Imaging.BitmapPixelFormat, Windows.Foundation, ContentType = WindowsRuntime]
+        $null = [Windows.Graphics.Imaging.BitmapAlphaMode, Windows.Foundation, ContentType = WindowsRuntime]
+        $null = [Windows.Globalization.Language, Windows.Foundation, ContentType = WindowsRuntime]
+        $null = [Windows.Storage.Streams.IRandomAccessStream, Windows.Foundation, ContentType = WindowsRuntime]
+
+        $script:WinRtAsTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+            $_.Name -eq 'AsTask' -and
+            $_.IsGenericMethodDefinition -and
+            $_.GetParameters().Count -eq 1 -and
+            $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+        } | Select-Object -First 1)
+
+        if (-not $script:WinRtAsTaskGeneric) {
+            throw "Could not locate WindowsRuntimeSystemExtensions.AsTask generic method."
+        }
+
+        $engine = $null
+        $langTag = $null
+        foreach ($code in @("zh-Hans-CN", "zh-CN", "zh-Hans")) {
+            try {
+                $lang = New-Object Windows.Globalization.Language($code)
+                if ([Windows.Media.Ocr.OcrEngine]::IsLanguageSupported($lang)) {
+                    $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)
+                    if ($engine) { $langTag = [string]$engine.RecognizerLanguage.LanguageTag; break }
+                }
+            } catch {}
+        }
+        if (-not $engine) {
+            $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+            if ($engine) { $langTag = [string]$engine.RecognizerLanguage.LanguageTag }
+        }
+        if (-not $engine) {
+            throw "Windows built-in OCR engine unavailable (no OCR language pack installed)."
+        }
+        $script:OcrEngine = $engine
+        $script:OcrLanguage = $langTag
+        return [ordered]@{ ok = $true; language = $langTag; error = $null }
+    } catch {
+        $script:OcrInitError = $_.Exception.Message
+        return [ordered]@{ ok = $false; language = $null; error = $script:OcrInitError }
+    }
+}
+
+function Invoke-WinRTAsync($asyncOp, [Type]$resultType) {
+    $task = $script:WinRtAsTaskGeneric.MakeGenericMethod($resultType).Invoke($null, @($asyncOp))
+    return $task.GetAwaiter().GetResult()
+}
+
+function Normalize-OcrText([string]$raw) {
+    if (-not $raw) { return "" }
+    $s = $raw.Trim()
+    $s = [regex]::Replace($s, '(?<=[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef@＠])\s+(?=[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef])', '')
+    $s = [regex]::Replace($s, '(?<=[\u4e00-\u9fff])\s+(?=[\(\)（）\[【\]】,:：，。！？!?、])', '')
+    $s = [regex]::Replace($s, '(?<=[\(\)（）\[【\]】,:：，。！？!?、])\s+(?=[\u4e00-\u9fff])', '')
+    return $s.Trim()
+}
+
+function Normalize-ChatNameKey([string]$name) {
+    if (-not $name) { return "" }
+    $s = $name -replace '（', '(' -replace '）', ')' -replace '\s+', ''
+    return $s.Trim().ToLowerInvariant()
+}
+
+function Test-ChatNameMatch([string]$actual, [string]$target) {
+    if (-not $actual -or -not $target) { return $false }
+    if ($actual -eq $target) { return $true }
+    $a = Normalize-ChatNameKey $actual
+    $t = Normalize-ChatNameKey $target
+    if (-not $a -or -not $t) { return $false }
+    return ($a -eq $t -or $a.Contains($t) -or $t.Contains($a))
+}
+
+function Invoke-OcrOnBitmap([System.Drawing.Bitmap]$bmp) {
+    $lines = @()
+    if (-not $bmp -or -not $script:OcrEngine) { return $lines }
+    $ms = $null; $ras = $null; $sb = $null
+    try {
+        $ms = New-Object System.IO.MemoryStream
+        $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Bmp)
+        $ms.Position = 0
+        $ras = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($ms)
+        $dec = Invoke-WinRTAsync ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($ras)) ([Windows.Graphics.Imaging.BitmapDecoder])
+        $sb = Invoke-WinRTAsync ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+        if ($sb.BitmapPixelFormat -ne [Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8) {
+            $conv = [Windows.Graphics.Imaging.SoftwareBitmap]::Convert(
+                $sb,
+                [Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8,
+                [Windows.Graphics.Imaging.BitmapAlphaMode]::Premultiplied
+            )
+            $sb.Dispose()
+            $sb = $conv
+        }
+        $ocrRes = Invoke-WinRTAsync ($script:OcrEngine.RecognizeAsync($sb)) ([Windows.Media.Ocr.OcrResult])
+        if ($ocrRes -and $ocrRes.Lines) {
+            foreach ($ln in $ocrRes.Lines) {
+                $txt = Normalize-OcrText ([string]$ln.Text)
+                if (-not $txt) { continue }
+                $minX = [double]::PositiveInfinity; $minY = [double]::PositiveInfinity
+                $maxX = 0.0; $maxY = 0.0
+                foreach ($wd in $ln.Words) {
+                    $br = $wd.BoundingRect
+                    if ($br.X -lt $minX) { $minX = $br.X }
+                    if ($br.Y -lt $minY) { $minY = $br.Y }
+                    if (($br.X + $br.Width) -gt $maxX) { $maxX = $br.X + $br.Width }
+                    if (($br.Y + $br.Height) -gt $maxY) { $maxY = $br.Y + $br.Height }
+                }
+                if ([double]::IsInfinity($minX)) { continue }
+                $lines += [pscustomobject]@{
+                    text = $txt
+                    x = [int]$minX
+                    y = [int]$minY
+                    w = [int][Math]::Max(1, $maxX - $minX)
+                    h = [int][Math]::Max(1, $maxY - $minY)
+                }
+            }
+        }
+    } finally {
+        if ($sb) { try { $sb.Dispose() } catch {} }
+        if ($ras) { try { $ras.Dispose() } catch {} }
+        if ($ms) { try { $ms.Dispose() } catch {} }
+    }
+    return @($lines | Sort-Object y, x)
+}
+
+function Read-WeComViaOcrFromBitmap([System.Drawing.Bitmap]$bmp, $layout, [bool]$includeSidebar = $false) {
+    $init = Initialize-WinRtOcr
+    if (-not $init.ok) {
+        return [ordered]@{ ok = $false; headerText = ""; messages = @(); chatList = @(); layout = $layout; msgHash = 0; ocrLanguage = $null; error = $init.error }
+    }
+    if (-not $bmp -or -not $layout -or $layout.IsBlank) {
+        return [ordered]@{ ok = $false; headerText = ""; messages = @(); chatList = @(); layout = $layout; msgHash = 0; ocrLanguage = $script:OcrLanguage; error = "Captured WeCom window image was blank." }
+    }
+
+    $hdrBmp = $null; $msgBmp = $null; $sbBmp = $null
+    try {
+        # 1. Header crop
+        $hdrX = $layout.ChatLeft + 8
+        $hdrY = 4
+        $hdrW = [Math]::Max(80, ($layout.ChatRight - $layout.ChatLeft) - 70)
+        $hdrH = [Math]::Max(30, $layout.HeaderBottom - 4)
+        $hdrBmp = [Win32Helper]::CropBitmap($bmp, $hdrX, $hdrY, $hdrW, $hdrH)
+        $hdrLines = @(Invoke-OcrOnBitmap $hdrBmp)
+        $headerText = ""
+        foreach ($hl in $hdrLines) {
+            if ($hl.x -le ($hdrW * 0.55) -and $hl.text.Length -gt 0 -and $hl.text.Length -lt 60) {
+                $cand = ($hl.text -replace '\s*[\(（]\d+[\)）]\s*$', '').Trim()
+                if ($cand -and $cand -notmatch '^[\.\·\-\+\s]+$') {
+                    $headerText = $cand
+                    break
+                }
+            }
+        }
+
+        # 2. Message area crop
+        $msgX = $layout.ChatLeft + 6
+        $msgY = $layout.HeaderBottom + 4
+        $msgW = [Math]::Max(120, ($layout.ChatRight - $layout.ChatLeft) - 12)
+        $msgH = [Math]::Max(80, ($layout.MsgBottom - $layout.HeaderBottom) - 8)
+        $msgBmp = [Win32Helper]::CropBitmap($bmp, $msgX, $msgY, $msgW, $msgH)
+        $rawLines = @(Invoke-OcrOnBitmap $msgBmp)
+
+        $annotated = @()
+        foreach ($ln in $rawLines) {
+            $bg = [Win32Helper]::ClassifyBubbleBg($bmp, ($msgX + $ln.x), ($msgY + $ln.y), $ln.w, $ln.h)
+            $leftMargin = $ln.x
+            $rightMargin = [Math]::Max(0, $msgW - ($ln.x + $ln.w))
+            $isCentered = ([Math]::Abs($leftMargin - $rightMargin) -lt 90 -and $ln.w -lt ($msgW * 0.45))
+            $isTime = ($isCentered -and ($ln.text -match '^\d{1,2}:\d{2}$' -or $ln.text -match '昨天|星期|刚刚|\d+月\d+日'))
+            $isMe = ($bg -eq "blue") -or (($bg -ne "white") -and ($leftMargin -gt $rightMargin + 36))
+            if ($bg -eq "white" -and $leftMargin -gt $rightMargin + 60) { $isMe = $true }
+            $annotated += [pscustomobject]@{
+                text = $ln.text; x = $ln.x; y = $ln.y; w = $ln.w; h = $ln.h
+                bg = $bg; isTime = $isTime; isMe = $isMe; leftMargin = $leftMargin; rightMargin = $rightMargin
+            }
+        }
+
+        $msgs = @()
+        $lastTs = ""
+        $pendingSender = ""
+        $cur = $null
+        for ($i = 0; $i -lt $annotated.Count; $i++) {
+            $a = $annotated[$i]
+            if ($a.isTime) {
+                $lastTs = $a.text
+                if ($cur) { $msgs += $cur; $cur = $null }
+                $pendingSender = ""
+                continue
+            }
+            # Detect group sender name sitting on gray background directly above a white incoming bubble
+            if ((-not $a.isMe) -and $a.bg -eq "bg" -and $a.text.Length -lt 28 -and ($i + 1) -lt $annotated.Count) {
+                $nxt = $annotated[$i + 1]
+                $gapNext = $nxt.y - ($a.y + $a.h)
+                if ((-not $nxt.isMe) -and (-not $nxt.isTime) -and $gapNext -ge -4 -and $gapNext -le 42 -and ($nxt.bg -eq "white" -or $nxt.bg -eq "other")) {
+                    if ($cur) { $msgs += $cur; $cur = $null }
+                    $pendingSender = $a.text
+                    continue
+                }
+            }
+            # Merge multi-line text inside the same bubble
+            if ($cur -and ($cur.isMe -eq $a.isMe)) {
+                $vGap = $a.y - $cur._bottomY
+                $sameCol = ([Math]::Abs($a.x - $cur._x) -lt 90) -or $a.isMe
+                if ($vGap -ge -6 -and $vGap -le 26 -and $sameCol) {
+                    $cur.text = ($cur.text + " " + $a.text).Trim()
+                    $cur._bottomY = $a.y + $a.h
+                    continue
+                }
+            }
+            if ($cur) { $msgs += $cur; $cur = $null }
+            $senderName = if ($a.isMe) { "" } elseif ($pendingSender) { $pendingSender } else { $headerText }
+            $pendingSender = ""
+            $cur = [ordered]@{
+                sender = $senderName
+                isMe = [bool]$a.isMe
+                quoted = ""
+                text = $a.text
+                timestamp = $lastTs
+                _x = $a.x
+                _bottomY = ($a.y + $a.h)
+            }
+        }
+        if ($cur) { $msgs += $cur }
+
+        $cleanMsgs = @()
+        foreach ($m in $msgs) {
+            $cleanMsgs += [ordered]@{
+                sender = [string]$m.sender
+                isMe = [bool]$m.isMe
+                quoted = [string]$m.quoted
+                text = [string]$m.text
+                timestamp = [string]$m.timestamp
+            }
+        }
+
+        # 3. Optional sidebar chat list OCR (used by doctor)
+        $chatList = @()
+        if ($includeSidebar -and $layout.ChatLeft -gt 140) {
+            $railX = [Math]::Max(48, [int]($layout.Width * 0.045))
+            $sbW = [Math]::Max(80, ($layout.ChatLeft - $railX) - 6)
+            $sbH = [Math]::Max(120, ($layout.Height - $layout.HeaderBottom) - 16)
+            $sbBmp = [Win32Helper]::CropBitmap($bmp, $railX, $layout.HeaderBottom, $sbW, $sbH)
+            $sbLines = @(Invoke-OcrOnBitmap $sbBmp)
+            $seenNames = @{}
+            $lastKeptY = -999
+            foreach ($sl in $sbLines) {
+                if ($sl.x -gt ($sbW * 0.58)) { continue }
+                if ($sl.text -match '^\d{1,2}:\d{2}$|^(刚刚|昨天|星期|搜索|置顶)$|分钟前|秒前|^\d+/\d+$') { continue }
+                if (($sl.y - $lastKeptY) -lt 36) { continue }
+                $cn = ($sl.text -replace '^\[?\d+条\]?\s*', '').Trim()
+                if ($cn.Length -ge 1 -and $cn.Length -le 28 -and -not $seenNames.ContainsKey($cn)) {
+                    $seenNames[$cn] = $true
+                    $chatList += $cn
+                    $lastKeptY = $sl.y
+                    if ($chatList.Count -ge 15) { break }
+                }
+            }
+        }
+
+        return [ordered]@{
+            ok = $true
+            headerText = $headerText
+            messages = [object[]]@($cleanMsgs)
+            chatList = [object[]]@($chatList)
+            layout = $layout
+            msgHash = [long]$layout.MsgAreaHash
+            ocrLanguage = $script:OcrLanguage
+            error = $null
+        }
+    } finally {
+        if ($hdrBmp) { try { $hdrBmp.Dispose() } catch {} }
+        if ($msgBmp) { try { $msgBmp.Dispose() } catch {} }
+        if ($sbBmp) { try { $sbBmp.Dispose() } catch {} }
+    }
+}
+
+function Read-WeComViaOcr($winInfo, [bool]$includeSidebar = $false) {
+    if (-not $winInfo) {
+        return [ordered]@{ ok = $false; headerText = ""; messages = @(); chatList = @(); layout = $null; msgHash = 0; ocrLanguage = $null; error = "No visible WeCom main window." }
+    }
+    $bmp = $null
+    try {
+        $bmp = [Win32Helper]::CaptureWindowBitmap((New-Object System.IntPtr($winInfo.Hwnd)))
+        if (-not $bmp) {
+            return [ordered]@{ ok = $false; headerText = ""; messages = @(); chatList = @(); layout = $null; msgHash = 0; ocrLanguage = $null; error = "PrintWindow returned null/blank for WeWorkWindow." }
+        }
+        $layout = [Win32Helper]::AnalyzeLayout($bmp)
+        return (Read-WeComViaOcrFromBitmap $bmp $layout $includeSidebar)
+    } finally {
+        if ($bmp) { try { $bmp.Dispose() } catch {} }
+    }
+}
+
+function Invoke-SwitchGroupVisual($winInfo, [string]$targetGroup) {
+    if (-not $winInfo) {
+        return [ordered]@{ ok = $false; activeGroup = $null; matchedRow = $null; error = "No visible WeCom main window." }
+    }
+    $hwnd = New-Object System.IntPtr($winInfo.Hwnd)
+    $prevHwnd = [Win32Helper]::GetForegroundWindow()
+    try {
+        if ([Win32Helper]::IsIconic($hwnd)) { [Win32Helper]::ShowWindow($hwnd, 9) | Out-Null }
+        [Win32Helper]::SetForegroundWindow($hwnd) | Out-Null
+        Start-Sleep -Milliseconds 140
+        [System.Windows.Forms.SendKeys]::SendWait("^f")
+        Start-Sleep -Milliseconds 180
+        try { [System.Windows.Forms.Clipboard]::SetText($targetGroup) } catch { Set-Clipboard -Value $targetGroup }
+        Start-Sleep -Milliseconds 40
+        [System.Windows.Forms.SendKeys]::SendWait("^a")
+        Start-Sleep -Milliseconds 30
+        [System.Windows.Forms.SendKeys]::SendWait("^v")
+        Start-Sleep -Milliseconds 450
+        [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
+        Start-Sleep -Milliseconds 320
+    } finally {
+        if ($prevHwnd -ne [IntPtr]::Zero -and $prevHwnd -ne $hwnd) {
+            Start-Sleep -Milliseconds 50
+            [Win32Helper]::SetForegroundWindow($prevHwnd) | Out-Null
+        }
+    }
+    $ocr = Read-WeComViaOcr $winInfo $false
+    if ($ocr.ok -and (Test-ChatNameMatch $ocr.headerText $targetGroup)) {
+        return [ordered]@{ ok = $true; activeGroup = $ocr.headerText; matchedRow = $targetGroup; error = $null }
+    }
+    return [ordered]@{ ok = $false; activeGroup = $ocr.headerText; matchedRow = $null; error = "视觉快捷键切群后当前标题为「$($ocr.headerText)」，未匹配「$targetGroup」" }
+}
+
+function Invoke-SendTextVisual($winInfo, [string]$targetGroup, [string]$text) {
+    $ocr = Read-WeComViaOcr $winInfo $false
+    if (-not $ocr.ok -or -not $ocr.layout) {
+        return [ordered]@{ ok = $false; method = $null; error = "Visual OCR fallback failed: $($ocr.error)" }
+    }
+    if ($ocr.headerText -and -not (Test-ChatNameMatch $ocr.headerText $targetGroup)) {
+        $sw = Invoke-SwitchGroupVisual $winInfo $targetGroup
+        if ($sw.ok) { $ocr = Read-WeComViaOcr $winInfo $false }
+    }
+    if ($ocr.headerText -and -not (Test-ChatNameMatch $ocr.headerText $targetGroup)) {
+        return [ordered]@{ ok = $false; method = $null; error = "Active group is '$($ocr.headerText)', expected '$targetGroup'. Aborted for safety." }
+    }
+
+    $lay = $ocr.layout
+    $clickX = [int]($winInfo.X + ($lay.ChatLeft + $lay.ChatRight) / 2)
+    $clickY = [int]($winInfo.Y + $lay.MsgBottom + (($lay.Height - $lay.MsgBottom) * 0.48))
+
+    $hwnd = New-Object System.IntPtr($winInfo.Hwnd)
+    $prevHwnd = [Win32Helper]::GetForegroundWindow()
+    try {
+        if ([Win32Helper]::IsIconic($hwnd)) { [Win32Helper]::ShowWindow($hwnd, 9) | Out-Null }
+        [Win32Helper]::SetForegroundWindow($hwnd) | Out-Null
+        Start-Sleep -Milliseconds 130
+        [Win32Helper]::LeftClick($clickX, $clickY)
+        Start-Sleep -Milliseconds 70
+        try { [System.Windows.Forms.Clipboard]::SetText($text) } catch { Set-Clipboard -Value $text }
+        Start-Sleep -Milliseconds 40
+        [System.Windows.Forms.SendKeys]::SendWait("^v")
+        Start-Sleep -Milliseconds 100
+        [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
+        Start-Sleep -Milliseconds 180
+    } finally {
+        if ($prevHwnd -ne [IntPtr]::Zero -and $prevHwnd -ne $hwnd) {
+            Start-Sleep -Milliseconds 50
+            [Win32Helper]::SetForegroundWindow($prevHwnd) | Out-Null
+        }
+    }
+    return [ordered]@{ ok = $true; method = "win_ocr_click_paste_enter"; error = $null }
+}
+
+function Invoke-SendFileVisual($winInfo, [string]$targetGroup, [string]$fullPath) {
+    $ocr = Read-WeComViaOcr $winInfo $false
+    if (-not $ocr.ok -or -not $ocr.layout) {
+        return [ordered]@{ ok = $false; method = $null; error = "Visual OCR fallback failed: $($ocr.error)" }
+    }
+    if ($ocr.headerText -and -not (Test-ChatNameMatch $ocr.headerText $targetGroup)) {
+        $sw = Invoke-SwitchGroupVisual $winInfo $targetGroup
+        if ($sw.ok) { $ocr = Read-WeComViaOcr $winInfo $false }
+    }
+    if ($ocr.headerText -and -not (Test-ChatNameMatch $ocr.headerText $targetGroup)) {
+        return [ordered]@{ ok = $false; method = $null; error = "Active group is '$($ocr.headerText)', expected '$targetGroup'. Aborted for safety." }
+    }
+
+    $lay = $ocr.layout
+    $clickX = [int]($winInfo.X + ($lay.ChatLeft + $lay.ChatRight) / 2)
+    $clickY = [int]($winInfo.Y + $lay.MsgBottom + (($lay.Height - $lay.MsgBottom) * 0.48))
+
+    $col = New-Object System.Collections.Specialized.StringCollection
+    $col.Add($fullPath) | Out-Null
+    [System.Windows.Forms.Clipboard]::SetFileDropList($col)
+
+    $hwnd = New-Object System.IntPtr($winInfo.Hwnd)
+    $prevHwnd = [Win32Helper]::GetForegroundWindow()
+    try {
+        if ([Win32Helper]::IsIconic($hwnd)) { [Win32Helper]::ShowWindow($hwnd, 9) | Out-Null }
+        [Win32Helper]::SetForegroundWindow($hwnd) | Out-Null
+        Start-Sleep -Milliseconds 150
+        [Win32Helper]::LeftClick($clickX, $clickY)
+        Start-Sleep -Milliseconds 80
+        [System.Windows.Forms.SendKeys]::SendWait("^v")
+        Start-Sleep -Milliseconds 350
+        [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
+        Start-Sleep -Milliseconds 250
+    } finally {
+        if ($prevHwnd -ne [IntPtr]::Zero -and $prevHwnd -ne $hwnd) {
+            Start-Sleep -Milliseconds 50
+            [Win32Helper]::SetForegroundWindow($prevHwnd) | Out-Null
+        }
+    }
+    return [ordered]@{ ok = $true; method = "win_ocr_filedrop_paste_enter"; error = $null }
+}
+
 function Invoke-SwitchGroup([System.Diagnostics.Process]$proc, [string]$targetGroup) {
-    $win = Get-WeComMainWindow $proc
+    $winSearch = Find-WeComMainWindowInfo
+    $win = $winSearch.element
     $list = Find-LeftChatList $win
     if (-not $list) {
+        if ($winSearch.winInfo) {
+            return (Invoke-SwitchGroupVisual $winSearch.winInfo $targetGroup)
+        }
         return [ordered]@{ ok = $false; activeGroup = $null; matchedRow = $null; error = "Could not locate WeCom chat list" }
     }
     $itemCond = New-Object System.Windows.Automation.PropertyCondition(
@@ -780,8 +1467,12 @@ function Invoke-SendText([System.Diagnostics.Process]$proc, [string]$targetGroup
     $webhook = Get-ArgValue "--webhook" ""
     if ($webhook) { return (Send-ViaWebhookText $webhook $text) }
 
-    $win = Get-WeComMainWindow $proc
+    $winSearch = Find-WeComMainWindowInfo
+    $win = $winSearch.element
     $els = Find-ChatElements $win
+    if (-not $els.found -and $winSearch.winInfo) {
+        return (Invoke-SendTextVisual $winSearch.winInfo $targetGroup $text)
+    }
     if ($els.found -and $els.headerText -and $els.headerText -ne $targetGroup) {
         $sw = Invoke-SwitchGroup $proc $targetGroup
         if ($sw.ok) { $els = Find-ChatElements $win }
@@ -856,8 +1547,12 @@ function Invoke-SendFile([System.Diagnostics.Process]$proc, [string]$targetGroup
         return [ordered]@{ ok = $false; method = $null; error = "File not found: $filePath" }
     }
     $fullPath = (Resolve-Path -LiteralPath $filePath).Path
-    $win = Get-WeComMainWindow $proc
+    $winSearch = Find-WeComMainWindowInfo
+    $win = $winSearch.element
     $els = Find-ChatElements $win
+    if (-not $els.found -and $winSearch.winInfo) {
+        return (Invoke-SendFileVisual $winSearch.winInfo $targetGroup $fullPath)
+    }
     if ($els.found -and $els.headerText -and $els.headerText -ne $targetGroup) {
         $sw = Invoke-SwitchGroup $proc $targetGroup
         if ($sw.ok) { $els = Find-ChatElements $win }
@@ -959,33 +1654,26 @@ function Invoke-Watch($targetGroups) {
         }
     }
 
-    $proc0 = Get-WeComProcess
-    $win0 = Get-WeComMainWindow $proc0
-    if ($win0) {
-        $sb0 = Get-SidebarSignatures $win0
-        foreach ($k in $sb0.Keys) {
-            if ($targetGroups -contains $k) { $knownSidebar[$k] = $sb0[$k] }
+    $lastOcrHash = $null
+    $isOcrBackend = $false
+
+    function Find-MatchedTarget([string]$actualName) {
+        foreach ($tg in $targetGroups) {
+            if (Test-ChatNameMatch $actualName $tg) { return $tg }
         }
-        $els0 = Find-ChatElements $win0
-        if ($els0.found -and ($targetGroups -contains $els0.headerText) -and -not $seededChats.ContainsKey($els0.headerText)) {
-            $c0 = Get-CountMap @(Parse-Messages $els0.messageList $els0.headerText)
-            foreach ($sig in $c0.Keys) { $knownCounts["$($els0.headerText)@@$sig"] = $c0[$sig] }
-            $seededChats[$els0.headerText] = $true
-            Save-WatchState
-        }
+        return $null
     }
 
-    function Check-ActiveChat($els, [bool]$fromSidebar) {
-        $chat = $els.headerText
-        $msgs = @(Parse-Messages $els.messageList $chat)
-        $incoming = @($msgs | Where-Object { -not $_.isMe })
-        $isDM = ($incoming.Count -gt 0 -and -not ($incoming | Where-Object { $_.sender -and $_.sender -ne $chat }))
-        $curCounts = Get-CountMap $msgs
+    function Check-ChatMessages([string]$chat, $msgs, [bool]$fromSidebar, [bool]$ocrMode = $false) {
+        $msgArr = @($msgs)
+        $incoming = @($msgArr | Where-Object { -not $_.isMe })
+        $isDM = ($incoming.Count -gt 0 -and -not ($incoming | Where-Object { $_.sender -and -not (Test-ChatNameMatch $_.sender $chat) }))
+        $curCounts = Get-CountMap $msgArr
 
         if (-not $seededChats.ContainsKey($chat)) {
             $seededChats[$chat] = $true
-            if ($fromSidebar -and $msgs.Count -gt 1) {
-                $histCounts = Get-CountMap @($msgs[0..($msgs.Count - 2)])
+            if ($fromSidebar -and $msgArr.Count -gt 1) {
+                $histCounts = Get-CountMap @($msgArr[0..($msgArr.Count - 2)])
                 foreach ($k in $histCounts.Keys) {
                     $sk = "$chat@@$k"
                     $prev = if ($knownCounts.ContainsKey($sk)) { $knownCounts[$sk] } else { 0 }
@@ -1010,9 +1698,10 @@ function Invoke-Watch($targetGroups) {
         }
         if ($deltaNeeded.Count -eq 0) { Save-WatchState; return $null }
 
+        $minCheckIdx = if ($ocrMode -and $msgArr.Count -gt 4) { $msgArr.Count - 4 } else { 0 }
         $newMsgs = @()
-        for ($idx = $msgs.Count - 1; $idx -ge 0; $idx--) {
-            $m = $msgs[$idx]; $sig = Get-Signature $m
+        for ($idx = $msgArr.Count - 1; $idx -ge $minCheckIdx; $idx--) {
+            $m = $msgArr[$idx]; $sig = Get-Signature $m
             if ($deltaNeeded.ContainsKey($sig) -and $deltaNeeded[$sig] -gt 0) {
                 $deltaNeeded[$sig] = $deltaNeeded[$sig] - 1
                 $newMsgs += $m
@@ -1030,7 +1719,7 @@ function Invoke-Watch($targetGroups) {
         $triggered = @()
         foreach ($m in $newMsgs) {
             if ($m.isMe) { continue }
-            if ($selfName -and $m.sender -eq $selfName) { continue }
+            if ($selfName -and (Test-ChatNameMatch $m.sender $selfName)) { continue }
             $txt = ([string]$m.text).Trim()
             if (-not $txt) { continue }
             $lower = $txt.ToLowerInvariant()
@@ -1055,16 +1744,52 @@ function Invoke-Watch($targetGroups) {
         }
 
         if ($triggered.Count -gt 0) {
-            $startIdx = [Math]::Max(0, $msgs.Count - 8)
-            $recent = @($msgs[$startIdx..($msgs.Count - 1)])
-            return [ordered]@{ ok = $true; chat = $chat; isDirectMessage = $isDM; triggered = [object[]]@($triggered); recent = [object[]]@($recent); error = $null }
+            $startIdx = [Math]::Max(0, $msgArr.Count - 8)
+            $recent = @($msgArr[$startIdx..($msgArr.Count - 1)])
+            return [ordered]@{ ok = $true; mode = if ($ocrMode) { "win_ocr" } else { "uia" }; chat = $chat; isDirectMessage = $isDM; triggered = [object[]]@($triggered); recent = [object[]]@($recent); error = $null }
         }
         return $null
     }
 
+    function Check-ActiveChat($els, [bool]$fromSidebar) {
+        $chat = $els.headerText
+        $msgs = @(Parse-Messages $els.messageList $chat)
+        return (Check-ChatMessages $chat $msgs $fromSidebar $false)
+    }
+
+    $winSearch0 = Find-WeComMainWindowInfo
+    if ($winSearch0.element) {
+        $win0 = $winSearch0.element
+        $sb0 = Get-SidebarSignatures $win0
+        foreach ($k in $sb0.Keys) {
+            if ($targetGroups -contains $k) { $knownSidebar[$k] = $sb0[$k] }
+        }
+        $els0 = Find-ChatElements $win0
+        if ($els0.found -and ($targetGroups -contains $els0.headerText) -and -not $seededChats.ContainsKey($els0.headerText)) {
+            $c0 = Get-CountMap @(Parse-Messages $els0.messageList $els0.headerText)
+            foreach ($sig in $c0.Keys) { $knownCounts["$($els0.headerText)@@$sig"] = $c0[$sig] }
+            $seededChats[$els0.headerText] = $true
+            Save-WatchState
+        } elseif (-not $els0.found -and $winSearch0.winInfo) {
+            $ocr0 = Read-WeComViaOcr $winSearch0.winInfo $false
+            if ($ocr0.ok) {
+                $isOcrBackend = $true
+                $lastOcrHash = $ocr0.msgHash
+                $matched0 = Find-MatchedTarget $ocr0.headerText
+                if ($matched0 -and -not $seededChats.ContainsKey($matched0)) {
+                    $c0 = Get-CountMap @($ocr0.messages)
+                    foreach ($sig in $c0.Keys) { $knownCounts["$matched0@@$sig"] = $c0[$sig] }
+                    $seededChats[$matched0] = $true
+                    Save-WatchState
+                }
+            }
+        }
+    }
+
     try {
         while ($true) {
-            Start-Sleep -Milliseconds $pollMs
+            $sleepMs = if ($isOcrBackend) { [Math]::Max($pollMs, 800) } else { $pollMs }
+            Start-Sleep -Milliseconds $sleepMs
             if (Test-Path -LiteralPath $rulesFile) {
                 $curWrite = (Get-Item -LiteralPath $rulesFile).LastWriteTimeUtc
                 if ($curWrite -ne $lastRulesWrite) {
@@ -1080,36 +1805,60 @@ function Invoke-Watch($targetGroups) {
                     } catch {}
                 }
             }
-            $proc = Get-WeComProcess
-            if (-not $proc) { continue }
-            $win = Get-WeComMainWindow $proc
-            if (-not $win) { continue }
+            $winSearch = Find-WeComMainWindowInfo
+            if (-not $winSearch.element -and -not $winSearch.winInfo) { continue }
 
-            $els = Find-ChatElements $win
-            if ($els.found -and ($targetGroups -contains $els.headerText)) {
-                $hit = Check-ActiveChat $els $false
-                if ($hit) { Clear-OwnPidFile $pidFile; Write-JsonOut $hit; exit 0 }
-            }
+            $els = if (-not $isOcrBackend -and $winSearch.element) { Find-ChatElements $winSearch.element } else { [ordered]@{ found = $false; headerText = ""; inputBox = $null } }
+            if ($els.found) {
+                $win = $winSearch.element
+                if ($targetGroups -contains $els.headerText) {
+                    $hit = Check-ActiveChat $els $false
+                    if ($hit) { Clear-OwnPidFile $pidFile; Write-JsonOut $hit; exit 0 }
+                }
 
-            $curOpen = if ($els.found) { $els.headerText } else { "" }
-            $sb = Get-SidebarSignatures $win
-            foreach ($name in $sb.Keys) {
-                if (-not ($targetGroups -contains $name)) { continue }
-                if ($name -eq $curOpen) { $knownSidebar[$name] = $sb[$name]; continue }
-                if (-not $knownSidebar.ContainsKey($name)) { $knownSidebar[$name] = $sb[$name]; continue }
-                if ($knownSidebar[$name] -ne $sb[$name]) {
-                    $knownSidebar[$name] = $sb[$name]
-                    if ($els.found -and $els.inputBox -and ((Get-ElementText $els.inputBox).Trim().Length -gt 0)) { continue }
-                    $restoreChat = $curOpen
-                    $sw = Invoke-SwitchGroup $proc $name
-                    if ($sw.ok) {
-                        $els2 = Find-ChatElements $win
-                        if ($els2.found -and $els2.headerText -eq $name) {
-                            $hit2 = Check-ActiveChat $els2 $true
-                            if ($hit2) { Clear-OwnPidFile $pidFile; Write-JsonOut $hit2; exit 0 }
+                $curOpen = $els.headerText
+                $sb = Get-SidebarSignatures $win
+                $proc = Get-WeComProcess
+                foreach ($name in $sb.Keys) {
+                    if (-not ($targetGroups -contains $name)) { continue }
+                    if ($name -eq $curOpen) { $knownSidebar[$name] = $sb[$name]; continue }
+                    if (-not $knownSidebar.ContainsKey($name)) { $knownSidebar[$name] = $sb[$name]; continue }
+                    if ($knownSidebar[$name] -ne $sb[$name]) {
+                        $knownSidebar[$name] = $sb[$name]
+                        if ($els.inputBox -and ((Get-ElementText $els.inputBox).Trim().Length -gt 0)) { continue }
+                        $restoreChat = $curOpen
+                        $sw = Invoke-SwitchGroup $proc $name
+                        if ($sw.ok) {
+                            $els2 = Find-ChatElements $win
+                            if ($els2.found -and $els2.headerText -eq $name) {
+                                $hit2 = Check-ActiveChat $els2 $true
+                                if ($hit2) { Clear-OwnPidFile $pidFile; Write-JsonOut $hit2; exit 0 }
+                            }
+                            if ($restoreChat -and $restoreChat -ne $name) { $null = Invoke-SwitchGroup $proc $restoreChat }
                         }
-                        if ($restoreChat -and $restoreChat -ne $name) { $null = Invoke-SwitchGroup $proc $restoreChat }
                     }
+                }
+            } elseif ($winSearch.winInfo) {
+                # Zero-OCR idle polling via fast pixel-hash diff; runs WinRT OCR only when message pixels change
+                $isOcrBackend = $true
+                $bmp = $null
+                try {
+                    $bmp = [Win32Helper]::CaptureWindowBitmap((New-Object System.IntPtr($winSearch.winInfo.Hwnd)))
+                    if (-not $bmp) { continue }
+                    $lay = [Win32Helper]::AnalyzeLayout($bmp)
+                    if ($lay.IsBlank) { continue }
+                    if ($null -ne $lastOcrHash -and $lay.MsgAreaHash -eq $lastOcrHash) { continue }
+                    $lastOcrHash = $lay.MsgAreaHash
+                    $ocr = Read-WeComViaOcrFromBitmap $bmp $lay $false
+                    if ($ocr.ok -and $ocr.headerText) {
+                        $matchedChat = Find-MatchedTarget $ocr.headerText
+                        if ($matchedChat) {
+                            $hitOcr = Check-ChatMessages $matchedChat $ocr.messages $false $true
+                            if ($hitOcr) { Clear-OwnPidFile $pidFile; Write-JsonOut $hitOcr; exit 0 }
+                        }
+                    }
+                } finally {
+                    if ($bmp) { try { $bmp.Dispose() } catch {} }
                 }
             }
         }
@@ -1225,12 +1974,38 @@ if ($cmd -eq "doctor") {
         } catch {}
     }
 
+    $backendMode = "uia"
+    $ocrFallback = $null
+    $ocrError = $null
+    $activeGroupVal = if ($els.headerText) { $els.headerText } else { $null }
+    $chatElementsReady = [bool]$els.found
+    $inputWritableVal = ($null -ne $els.inputBox)
+    $chatListVal = @(if ($els.found) { Get-ChatListNames $win } else { @() })
     $sample = @(if ($els.messageList) { Parse-Messages $els.messageList $els.headerText })
+
+    # Automatic WinRT Offline OCR Fallback for DirectUI / WeCom 5.x when UIA exposes 0 chat controls
+    if ($mainWinFound -and -not $els.found -and $winSearch.winInfo) {
+        $noChatControls = ($els.editCount -eq 0 -and $els.listCount -eq 0 -and $els.textCount -eq 0)
+        if ($noChatControls) {
+            $ocrFallback = Read-WeComViaOcr $winSearch.winInfo (-not $fastMode)
+            if ($ocrFallback.ok -and ($ocrFallback.headerText -or $ocrFallback.messages.Count -gt 0 -or $ocrFallback.chatList.Count -gt 0)) {
+                $backendMode = "win_ocr"
+                $chatElementsReady = $true
+                $inputWritableVal = $true
+                $activeGroupVal = if ($ocrFallback.headerText) { $ocrFallback.headerText } else { $null }
+                $sample = @($ocrFallback.messages)
+                $chatListVal = @($ocrFallback.chatList)
+            } else {
+                $ocrError = if ($ocrFallback) { $ocrFallback.error } else { "OCR fallback failed" }
+            }
+        }
+    }
+
     $msgCount = $sample.Count
     $incoming = @($sample | Where-Object { -not $_.isMe })
     $directChat = $null
-    if ($incoming.Count -gt 0) {
-        $directChat = -not ($incoming | Where-Object { $_.sender -and $_.sender -ne $els.headerText })
+    if ($incoming.Count -gt 0 -and $activeGroupVal) {
+        $directChat = -not ($incoming | Where-Object { $_.sender -and -not (Test-ChatNameMatch $_.sender $activeGroupVal) })
     }
 
     $exeDisplay = if ($wecomExePath) { $wecomExePath } else { "WXWork.exe" }
@@ -1246,16 +2021,20 @@ if ($cmd -eq "doctor") {
             $issues += "WeCom process is running, but no main chat window (WeWorkWindow) was found."
             $fixSteps += "请确认企业微信已完成扫码登录并进入主聊天界面（不要停留在登录窗口或最小化到托盘），再重新运行 doctor。"
         }
-    } elseif ($mainWinFound -and -not $els.found) {
+    } elseif ($mainWinFound -and -not $chatElementsReady) {
         $noChatControls = ($els.editCount -eq 0 -and $els.listCount -eq 0 -and $els.textCount -eq 0)
-        if ($noChatControls -and $hasCefChild) {
+        if ($noChatControls -and $ocrError) {
+            $failureReason = "ocr_fallback_failed"
+            $issues += "WeCom 5.x DirectUI exposes 0 UIA chat controls, and Windows native OCR fallback failed: $ocrError"
+            $fixSteps += "1) 确保企业微信主窗口正常显示在桌面上并点开具体聊天页；2) 若提示缺少 OCR 语言包，请在 Windows 设置 → 时间和语言 → 语言 中确认已安装「中文(简体)」，再重新运行 doctor。"
+        } elseif ($noChatControls -and $hasCefChild) {
             $failureReason = "cef_accessibility_disabled"
             $issues += "Visible WeCom main window (WeWorkWindow, hwnd=$selectedHwnd) found, but its CEF/Chromium view only exposes Pane nodes (UIA nodes: $($els.uiaNodeCount), Edit/List/Text: 0)."
             $fixSteps += "企业微信主窗口已找到，但 CEF 渲染层未开启无障碍树。请先彻底退出企业微信（右键托盘退出），再用命令重启：`"$exeDisplay`" --force-renderer-accessibility ，登录后点开目标会话，再重新运行 doctor。"
         } elseif ($noChatControls) {
             $failureReason = "directui_no_uia_tree"
             $issues += "Visible WeCom main window (WeWorkWindow, hwnd=$selectedHwnd) found, but UIA exposes only $($els.uiaNodeCount) nodes with 0 Edit/List/Text controls (DirectUI/self-drawn UI not exposing UIA tree)."
-            $fixSteps += "企业微信主窗口已定位，但当前 Windows 客户端未向 UIA 暴露内部聊天控件树。请先尝试：1) 彻底退出企业微信后用 `"$exeDisplay`" --force-renderer-accessibility 启动；2) 若重启后仍为 0 个聊天控件，说明该 5.x DirectUI 版本屏蔽了 UIA 树（需要暴露 UIA 的客户端版本或改用 macOS）。"
+            $fixSteps += "企业微信主窗口已定位，但当前 Windows 客户端未向 UIA 暴露内部聊天控件树，且未能从画面中读取到聊天内容。请点进任意具体聊天页后重试 doctor。"
         } else {
             $failureReason = "chat_not_selected"
             $issues += "WeCom main window is readable (UIA nodes: $($els.uiaNodeCount)), but no active chat message list or input box was found."
@@ -1266,14 +2045,15 @@ if ($cmd -eq "doctor") {
     $pinfo = Read-PidInfo (Get-DefaultPidFile)
     $watcherRunning = ($null -ne $pinfo -and (Test-PidAlive ([int]$pinfo.pid)))
 
-    $ready = $running -and (-not $uacMismatch) -and $mainWinFound -and $els.found
-    if ($openSettings -and -not $ready -and $mainWinFound -and -not $els.found) {
+    $ready = $running -and (-not $uacMismatch) -and $mainWinFound -and $chatElementsReady
+    if ($openSettings -and -not $ready -and $mainWinFound -and -not $chatElementsReady) {
         try { Start-Process "ms-settings:easeofaccess" } catch {}
     }
 
     $outObj = [ordered]@{
         ok = $true
         ready = $ready
+        mode = $backendMode
         failureReason = $failureReason
         os = "Windows $([System.Environment]::OSVersion.VersionString)"
         powershell = $PSVersionTable.PSVersion.ToString()
@@ -1289,17 +2069,31 @@ if ($cmd -eq "doctor") {
         windowInfo = Format-WinInfoSummary $winSearch.winInfo
         hiddenMainWindow = Format-WinInfoSummary $winSearch.hiddenMainWindow
         uiaNodeCount = $els.uiaNodeCount
-        chatElementsFound = $els.found
-        activeGroup = if ($els.headerText) { $els.headerText } else { $null }
+        chatElementsFound = $chatElementsReady
+        activeGroup = $activeGroupVal
         isDirectMessage = $directChat
         messageCount = $msgCount
-        inputWritable = ($null -ne $els.inputBox)
-        chatList = [object[]]@(Get-ChatListNames $win)
+        inputWritable = $inputWritableVal
+        chatList = [object[]]@($chatListVal)
         watcherRunning = $watcherRunning
         issues = [object[]]@($issues)
         fixSteps = [object[]]@($fixSteps)
     }
+    if ($backendMode -eq "win_ocr" -and $ocrFallback) {
+        $outObj["ocrLanguage"] = $ocrFallback.ocrLanguage
+        if ($ocrFallback.layout) {
+            $outObj["layout"] = [ordered]@{
+                width = $ocrFallback.layout.Width
+                height = $ocrFallback.layout.Height
+                chatLeft = $ocrFallback.layout.ChatLeft
+                chatRight = $ocrFallback.layout.ChatRight
+                headerBottom = $ocrFallback.layout.HeaderBottom
+                msgBottom = $ocrFallback.layout.MsgBottom
+            }
+        }
+    }
     if (-not $ready -and -not $fastMode) {
+        if ($ocrError) { $outObj["ocrError"] = $ocrError }
         $outObj["controlTypeCounts"] = $els.controlTypeCounts
         $outObj["childWindowClasses"] = [object[]]@($childClasses)
         $outObj["candidateWindows"] = [object[]]@($winSearch.candidates)
@@ -1339,15 +2133,25 @@ if (-not $proc) {
 
 switch ($cmd) {
     "read" {
-        $win = Get-WeComMainWindow $proc
+        $winSearch = Find-WeComMainWindowInfo
+        $win = $winSearch.element
         $els = Find-ChatElements $win
         if (-not $els.found) {
+            if ($winSearch.winInfo) {
+                $ocr = Read-WeComViaOcr $winSearch.winInfo $false
+                if ($ocr.ok) {
+                    Write-JsonOut ([ordered]@{ ok = $true; mode = "win_ocr"; activeGroup = $ocr.headerText; messages = [object[]]@($ocr.messages); inputValue = ""; error = $null })
+                    exit 0
+                }
+                Write-JsonOut ([ordered]@{ ok = $false; activeGroup = $null; messages = @(); inputValue = $null; error = "UIA failed and OCR fallback failed: $($ocr.error)" })
+                exit 1
+            }
             Write-JsonOut ([ordered]@{ ok = $false; activeGroup = $null; messages = @(); inputValue = $null; error = "Could not locate chat elements. Run doctor first." })
             exit 1
         }
         $msgs = @(Parse-Messages $els.messageList $els.headerText)
         $inp = Get-ElementText $els.inputBox
-        Write-JsonOut ([ordered]@{ ok = $true; activeGroup = $els.headerText; messages = [object[]]@($msgs); inputValue = $inp; error = $null })
+        Write-JsonOut ([ordered]@{ ok = $true; mode = "uia"; activeGroup = $els.headerText; messages = [object[]]@($msgs); inputValue = $inp; error = $null })
     }
     "switch-group" {
         if (-not $targetGroup) { Write-JsonOut ([ordered]@{ ok = $false; error = "Missing --group" }); exit 1 }
