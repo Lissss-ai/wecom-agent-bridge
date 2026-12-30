@@ -812,7 +812,13 @@ if ($cmd -eq "doctor") {
     $win = if ($running -and -not $uacMismatch) { Get-WeComMainWindow $proc } else { $null }
     $mainWinFound = ($null -ne $win)
     $els = if ($mainWinFound) { Find-ChatElements $win } else { [ordered]@{ found = $false; headerText = ""; messageList = $null; inputBox = $null; uiaNodeCount = 0 } }
-    $msgCount = if ($els.messageList) { @(Parse-Messages $els.messageList).Count } else { 0 }
+    $sample = @(if ($els.messageList) { Parse-Messages $els.messageList $els.headerText })
+    $msgCount = $sample.Count
+    $incoming = @($sample | Where-Object { -not $_.isMe })
+    $directChat = $null
+    if ($incoming.Count -gt 0) {
+        $directChat = -not ($incoming | Where-Object { $_.sender -and $_.sender -ne $els.headerText })
+    }
 
     if ($running -and -not $uacMismatch -and -not $mainWinFound) {
         $issues += "WeCom process is running, but no visible main window was found."
@@ -843,6 +849,7 @@ if ($cmd -eq "doctor") {
         uiaNodeCount = $els.uiaNodeCount
         chatElementsFound = $els.found
         activeGroup = if ($els.headerText) { $els.headerText } else { $null }
+        isDirectMessage = $directChat
         messageCount = $msgCount
         inputWritable = ($null -ne $els.inputBox)
         chatList = [object[]]@(Get-ChatListNames $win)

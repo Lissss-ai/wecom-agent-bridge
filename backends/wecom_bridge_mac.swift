@@ -96,6 +96,7 @@ struct DoctorResult: Codable {
     let windowTitles: [String]
     let chatElementsFound: Bool
     let activeGroup: String?
+    let isDirectMessage: Bool?
     let geometryUnstable: Bool
     let unknownCount: Int
     let messageCount: Int
@@ -993,6 +994,7 @@ func runDoctor() -> Never {
     var mainWinFound = false
     var chatFound = false
     var activeGroup: String? = nil
+    var directChat: Bool?
     var geometryUnstable = false
     var unknownCount = 0
     var msgCount = 0
@@ -1016,6 +1018,7 @@ func runDoctor() -> Never {
                     if unstable(msgs, next) { geometryUnstable = true }
                     msgs = next
                 }
+                directChat = els.memberTable == nil
                 msgCount = msgs.count
                 unknownCount = msgs.filter { $0.isMe == nil }.count
                 if geometryUnstable || unknownCount > 0 {
@@ -1051,6 +1054,7 @@ func runDoctor() -> Never {
         windowTitles: winTitles,
         chatElementsFound: chatFound,
         activeGroup: activeGroup,
+        isDirectMessage: directChat,
         geometryUnstable: geometryUnstable,
         unknownCount: unknownCount,
         messageCount: msgCount,

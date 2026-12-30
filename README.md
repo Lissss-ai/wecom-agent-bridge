@@ -6,7 +6,7 @@
 
 发给 Codex、Antigravity、豆包或 WorkBuddy 的本地 Agent。
 
-> 安装或更新 https://github.com/Lissss-ai/wecom-agent-bridge ，重新读取根目录 SKILL.md。启动企业微信智能回复，先让我选聊天窗口和语气。
+> 安装或更新 https://github.com/Lissss-ai/wecom-agent-bridge ，重新读取根目录 SKILL.md。启动企业微信智能回复，先选聊天窗口，再按私聊或群聊用一句话确认能否直接回复，并选择语气。
 
 启动后会给出本机工作台地址，并预览一条可选的连接测试消息。只有你同意才会发送测试。
 
