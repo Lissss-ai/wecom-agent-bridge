@@ -1,9 +1,9 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-  Windows UI Automation backend for WeCom (企业微信 / WXWork.exe) — v2.1.0
+  Windows UI Automation backend for WeCom (企业微信 / WXWork.exe) — v2.3.1
   Zero third-party dependencies: uses built-in .NET UIAutomationClient + WinForms.
-  Supports: doctor, status, stop, read, send, send-file, watch, reply-and-watch, optional --webhook.
+  Supports: doctor, status, stop, read, switch-group, send, send-file, watch, reply-and-watch, optional --webhook.
 #>
 
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -17,20 +17,132 @@ Add-Type -AssemblyName System.Net.Http
 
 Add-Type @"
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Text;
+
+public class WinInfo {
+    public long Hwnd;
+    public int Pid;
+    public bool Visible;
+    public bool Iconic;
+    public string ClassName;
+    public string Title;
+    public int X;
+    public int Y;
+    public int Width;
+    public int Height;
+}
+
 public static class Win32Helper {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RECT {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+    [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr hWndParent, EnumWindowsProc lpEnumFunc, IntPtr lParam);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
     [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo);
     [DllImport("user32.dll", SetLastError = true)] public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll", SetLastError = true)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
+
+    public const uint WM_GETOBJECT = 0x003D;
     public const uint WM_KEYDOWN = 0x0100;
     public const uint WM_KEYUP   = 0x0101;
     public const int  VK_RETURN  = 0x0D;
+    public const uint SMTO_ABORTIFHUNG = 0x0002;
     public const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
     public const uint MOUSEEVENTF_LEFTUP   = 0x0004;
+
+    private static bool ContainsPid(int[] pids, int target) {
+        if (pids == null) return false;
+        for (int i = 0; i < pids.Length; i++) {
+            if (pids[i] == target) return true;
+        }
+        return false;
+    }
+
+    private static WinInfo ReadWinInfo(IntPtr hWnd, int pid) {
+        StringBuilder cls = new StringBuilder(256);
+        GetClassName(hWnd, cls, cls.Capacity);
+        StringBuilder txt = new StringBuilder(512);
+        GetWindowText(hWnd, txt, txt.Capacity);
+        RECT rc;
+        int x = 0, y = 0, w = 0, h = 0;
+        if (GetWindowRect(hWnd, out rc)) {
+            x = rc.Left;
+            y = rc.Top;
+            w = rc.Right - rc.Left;
+            h = rc.Bottom - rc.Top;
+        }
+        WinInfo info = new WinInfo();
+        info.Hwnd = hWnd.ToInt64();
+        info.Pid = pid;
+        info.Visible = IsWindowVisible(hWnd);
+        info.Iconic = IsIconic(hWnd);
+        info.ClassName = cls.ToString();
+        info.Title = txt.ToString();
+        info.X = x;
+        info.Y = y;
+        info.Width = w;
+        info.Height = h;
+        return info;
+    }
+
+    public static WinInfo[] EnumProcessWindows(int[] pids) {
+        List<WinInfo> list = new List<WinInfo>();
+        EnumWindows(delegate(IntPtr hWnd, IntPtr lParam) {
+            uint wp = 0;
+            GetWindowThreadProcessId(hWnd, out wp);
+            if (ContainsPid(pids, (int)wp)) {
+                list.Add(ReadWinInfo(hWnd, (int)wp));
+            }
+            return true;
+        }, IntPtr.Zero);
+        return list.ToArray();
+    }
+
+    public static WinInfo[] EnumChildWinInfo(IntPtr parentHwnd) {
+        List<WinInfo> list = new List<WinInfo>();
+        if (parentHwnd == IntPtr.Zero) return list.ToArray();
+        EnumChildWindows(parentHwnd, delegate(IntPtr hWnd, IntPtr lParam) {
+            uint wp = 0;
+            GetWindowThreadProcessId(hWnd, out wp);
+            list.Add(ReadWinInfo(hWnd, (int)wp));
+            return list.Count < 64;
+        }, IntPtr.Zero);
+        return list.ToArray();
+    }
+
+    public static void ProbeAccessibility(IntPtr hWnd) {
+        if (hWnd == IntPtr.Zero) return;
+        IntPtr res = IntPtr.Zero;
+        IntPtr objClient = new IntPtr(-4);
+        SendMessageTimeout(hWnd, WM_GETOBJECT, IntPtr.Zero, objClient, SMTO_ABORTIFHUNG, 250, out res);
+        WinInfo[] children = EnumChildWinInfo(hWnd);
+        for (int i = 0; i < children.Length; i++) {
+            string cn = children[i].ClassName;
+            if (cn == "Chrome_RenderWidgetHostHWND" || cn == "CefBrowserWindow" || cn == "Chrome_WidgetWin_1" || cn == "Qt5QWindowIcon") {
+                SendMessageTimeout(new IntPtr(children[i].Hwnd), WM_GETOBJECT, IntPtr.Zero, objClient, SMTO_ABORTIFHUNG, 250, out res);
+            }
+        }
+    }
+
     public static void LeftClick(int x, int y) {
         SetCursorPos(x, y);
         System.Threading.Thread.Sleep(30);
@@ -46,7 +158,7 @@ public static class Win32Helper {
 }
 "@
 
-$TOOL_VERSION = "2.2.0"
+$TOOL_VERSION = "2.3.1"
 $ScriptArgs = @($args)
 $cmd = if ($ScriptArgs.Length -gt 0) { [string]$ScriptArgs[0] } else { "doctor" }
 
@@ -192,35 +304,149 @@ function Test-IsAdmin {
     return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
-function Get-WeComProcess {
-    $procs = Get-Process -Name "WXWork" -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 }
-    if (-not $procs) {
-        $procs = Get-Process -Name "WXWork" -ErrorAction SilentlyContinue
+$EXCLUDED_WIN_CLASSES = @(
+    "OpenAPIWebViewWindow",
+    "Tencent.WXWork.PreloadHostWindow2",
+    "Tencent.WXWork.WedocHostWindow",
+    "PerryShadowWnd",
+    "Tooltips_class32",
+    "IME",
+    "MSCTFIME UI",
+    "Chrome_WidgetWin_0",
+    "Chrome_SystemMessageWindow"
+)
+
+function Format-WinInfoSummary($w) {
+    if (-not $w) { return $null }
+    return [ordered]@{
+        hwnd = [long]$w.Hwnd
+        pid = [int]$w.Pid
+        className = [string]$w.ClassName
+        title = [string]$w.Title
+        visible = [bool]$w.Visible
+        iconic = [bool]$w.Iconic
+        rect = "$($w.X),$($w.Y),$($w.Width)x$($w.Height)"
     }
+}
+
+function Get-WeComProcesses {
+    return @(Get-Process -Name "WXWork" -ErrorAction SilentlyContinue)
+}
+
+function Find-WeComMainWindowInfo($procs = $null) {
+    if (-not $procs) { $procs = Get-WeComProcesses }
+    $procArr = @($procs | Where-Object { $null -ne $_ })
+    if ($procArr.Count -eq 0) {
+        return [ordered]@{
+            found = $false; element = $null; winInfo = $null; pid = $null
+            mainWindowHidden = $false; hiddenMainWindow = $null
+            popupWindow = $null; candidates = @()
+        }
+    }
+
+    [int[]]$pidArr = @($procArr | ForEach-Object { [int]$_.Id })
+    $allWins = @([Win32Helper]::EnumProcessWindows($pidArr))
+
+    $tier1 = @()
+    $tier2 = @()
+    $hiddenMains = @()
+    $popupWin = $null
+    $candidates = @()
+
+    foreach ($w in $allWins) {
+        $isExcluded = $EXCLUDED_WIN_CLASSES -contains $w.ClassName
+        $isOffscreen = ($w.X -le -10000 -or $w.Y -le -10000)
+        $isTiny = ($w.Width -lt 200 -or $w.Height -lt 150)
+        $area = [long][Math]::Max(0, $w.Width) * [long][Math]::Max(0, $w.Height)
+        $isMainClass = ($w.ClassName -eq "WeWorkWindow")
+        $isMainTitle = ($w.Title -eq "企业微信" -or $w.Title -like "企业微信*" -or $w.Title -like "*WeCom*")
+
+        if ($isMainClass -or $w.Visible -or ($w.Title -and $w.Title.Length -gt 0)) {
+            if ($candidates.Count -lt 10) {
+                $candidates += (Format-WinInfoSummary $w)
+            }
+        }
+
+        if ($w.ClassName -eq "OpenAPIWebViewWindow" -and -not $popupWin) {
+            $popupWin = $w
+        }
+
+        if ($isMainClass) {
+            if ($w.Visible -and (-not $w.Iconic) -and (-not $isOffscreen) -and (-not $isTiny)) {
+                $tier1 += [pscustomobject]@{ win = $w; titleRank = if ($isMainTitle) { 1 } else { 0 }; area = $area }
+            } else {
+                $hiddenMains += [pscustomobject]@{ win = $w; titleRank = if ($isMainTitle) { 1 } else { 0 }; area = $area }
+            }
+        } elseif ((-not $isExcluded) -and $isMainTitle -and $w.Visible -and (-not $w.Iconic) -and (-not $isOffscreen) -and $w.Width -ge 400 -and $w.Height -ge 300) {
+            $tier2 += [pscustomobject]@{ win = $w; titleRank = 1; area = $area }
+        }
+    }
+
+    $selected = $null
+    if ($tier1.Count -gt 0) {
+        $selected = ($tier1 | Sort-Object -Property @{ Expression = "titleRank"; Descending = $true }, @{ Expression = "area"; Descending = $true } | Select-Object -First 1).win
+    } elseif ($tier2.Count -gt 0) {
+        $selected = ($tier2 | Sort-Object -Property @{ Expression = "area"; Descending = $true } | Select-Object -First 1).win
+    }
+
+    $hiddenMain = $null
+    if (-not $selected -and $hiddenMains.Count -gt 0) {
+        $hiddenMain = ($hiddenMains | Sort-Object -Property @{ Expression = "titleRank"; Descending = $true }, @{ Expression = "area"; Descending = $true } | Select-Object -First 1).win
+    }
+
+    $uiaEl = $null
+    if ($selected) {
+        try {
+            $hwndPtr = New-Object System.IntPtr($selected.Hwnd)
+            $uiaEl = [System.Windows.Automation.AutomationElement]::FromHandle($hwndPtr)
+        } catch { $uiaEl = $null }
+        if (-not $uiaEl) {
+            try {
+                $root = [System.Windows.Automation.AutomationElement]::RootElement
+                $cond = New-Object System.Windows.Automation.PropertyCondition(
+                    [System.Windows.Automation.AutomationElement]::ProcessIdProperty,
+                    [int]$selected.Pid
+                )
+                $uWins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $cond)
+                for ($i = 0; $i -lt $uWins.Count; $i++) {
+                    if ([long]$uWins.Item($i).Current.NativeWindowHandle -eq [long]$selected.Hwnd) {
+                        $uiaEl = $uWins.Item($i)
+                        break
+                    }
+                }
+            } catch {}
+        }
+    }
+
+    $ownerPid = if ($selected) { [int]$selected.Pid } elseif ($hiddenMain) { [int]$hiddenMain.Pid } else { [int]$procArr[0].Id }
+    return [ordered]@{
+        found = ($null -ne $uiaEl)
+        element = $uiaEl
+        winInfo = $selected
+        pid = $ownerPid
+        mainWindowHidden = ($null -eq $selected -and $null -ne $hiddenMain)
+        hiddenMainWindow = $hiddenMain
+        popupWindow = $popupWin
+        candidates = [object[]]@($candidates)
+    }
+}
+
+function Get-WeComProcess {
+    $procs = Get-WeComProcesses
+    if ($procs.Count -eq 0) { return $null }
+    $info = Find-WeComMainWindowInfo $procs
+    if ($info.pid) {
+        $matched = $procs | Where-Object { $_.Id -eq $info.pid } | Select-Object -First 1
+        if ($matched) { return $matched }
+    }
+    $withHandle = $procs | Where-Object { $_.MainWindowHandle -ne 0 } | Select-Object -First 1
+    if ($withHandle) { return $withHandle }
     return ($procs | Select-Object -First 1)
 }
 
-function Get-WeComMainWindow([System.Diagnostics.Process]$proc) {
-    if (-not $proc) { return $null }
-    $root = [System.Windows.Automation.AutomationElement]::RootElement
-    $cond = New-Object System.Windows.Automation.PropertyCondition(
-        [System.Windows.Automation.AutomationElement]::ProcessIdProperty,
-        [int]$proc.Id
-    )
-    $wins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $cond)
-    if ($wins.Count -eq 0 -and $proc.MainWindowHandle -ne 0) {
-        try { return [System.Windows.Automation.AutomationElement]::FromHandle($proc.MainWindowHandle) } catch { return $null }
-    }
-    $best = $null
-    $bestArea = -1.0
-    foreach ($w in $wins) {
-        $name = $w.Current.Name
-        if ($name -eq "企业微信" -or $name -like "*WeCom*") { return $w }
-        $r = $w.Current.BoundingRectangle
-        $area = if ([double]::IsInfinity($r.Width) -or [double]::IsInfinity($r.Height)) { 0 } else { $r.Width * $r.Height }
-        if ($area -gt $bestArea) { $bestArea = $area; $best = $w }
-    }
-    return $best
+function Get-WeComMainWindow([System.Diagnostics.Process]$proc = $null) {
+    $info = Find-WeComMainWindowInfo
+    return $info.element
 }
 
 function Get-ElementText([System.Windows.Automation.AutomationElement]$el) {
@@ -242,22 +468,47 @@ function Get-ElementText([System.Windows.Automation.AutomationElement]$el) {
     return [string]$el.Current.Name
 }
 
-function Find-ChatElements([System.Windows.Automation.AutomationElement]$win) {
-    $result = [ordered]@{ found = $false; headerText = ""; messageList = $null; inputBox = $null; uiaNodeCount = 0 }
+function Find-ChatElements([System.Windows.Automation.AutomationElement]$win, [long]$hwndLong = 0, [bool]$probeA11y = $false) {
+    $result = [ordered]@{
+        found = $false; headerText = ""; messageList = $null; inputBox = $null
+        uiaNodeCount = 0; controlTypeCounts = [ordered]@{}; hasCefNode = $false
+        editCount = 0; listCount = 0; textCount = 0
+    }
     if (-not $win) { return $result }
 
     $winRect = $win.Current.BoundingRectangle
+    $winMinY = if ([double]::IsInfinity($winRect.Y)) { -10000.0 } else { $winRect.Y }
     $all = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+    if ($probeA11y -and $all.Count -le 10) {
+        $probeHwnd = if ($hwndLong -ne 0) { $hwndLong } else { [long]$win.Current.NativeWindowHandle }
+        if ($probeHwnd -ne 0) {
+            try {
+                [Win32Helper]::ProbeAccessibility((New-Object System.IntPtr($probeHwnd)))
+                Start-Sleep -Milliseconds 180
+                $all = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+            } catch {}
+        }
+    }
     $result.uiaNodeCount = $all.Count
 
     $edits = @()
     $lists = @()
+    $fallbackLists = @()
     $texts = @()
+    $ctCounts = [ordered]@{}
+    $cefClasses = @("Chrome_RenderWidgetHostHWND", "CefBrowserWindow", "Chrome_WidgetWin_1", "WXWorkWebViewHostWindow")
 
     for ($i = 0; $i -lt $all.Count; $i++) {
         $el = $all.Item($i)
         try {
             $ct = $el.Current.ControlType
+            $ctName = ([string]$ct.ProgrammaticName) -replace '^ControlType\.', ''
+            if ($ctName) {
+                if ($ctCounts.Contains($ctName)) { $ctCounts[$ctName] = $ctCounts[$ctName] + 1 } else { $ctCounts[$ctName] = 1 }
+            }
+            $cn = [string]$el.Current.ClassName
+            if ($cefClasses -contains $cn) { $result.hasCefNode = $true }
+
             $rect = $el.Current.BoundingRectangle
             if ([double]::IsInfinity($rect.Width) -or $rect.Width -le 0 -or $rect.Height -le 0) { continue }
 
@@ -269,6 +520,10 @@ function Find-ChatElements([System.Windows.Automation.AutomationElement]$win) {
                 if ($rect.Width -gt 150 -and $rect.Height -gt 120) {
                     $lists += [pscustomobject]@{ el = $el; rect = $rect }
                 }
+            } elseif ($ct -eq [System.Windows.Automation.ControlType]::Tree -or $ct -eq [System.Windows.Automation.ControlType]::Table -or $ct -eq [System.Windows.Automation.ControlType]::DataGrid) {
+                if ($rect.Width -gt 150 -and $rect.Height -gt 120) {
+                    $fallbackLists += [pscustomobject]@{ el = $el; rect = $rect }
+                }
             } elseif ($ct -eq [System.Windows.Automation.ControlType]::Text) {
                 $nm = ([string]$el.Current.Name).Trim()
                 if ($nm.Length -gt 0 -and $nm.Length -lt 80) {
@@ -278,12 +533,18 @@ function Find-ChatElements([System.Windows.Automation.AutomationElement]$win) {
         } catch {}
     }
 
+    $result.controlTypeCounts = $ctCounts
+    $result.editCount = $edits.Count
+    $result.listCount = $lists.Count + $fallbackLists.Count
+    $result.textCount = $texts.Count
+
     $inputEntry = $edits | Sort-Object { $_.rect.Y }, { $_.rect.Width * $_.rect.Height } -Descending | Select-Object -First 1
     if (-not $inputEntry) { return $result }
     $result.inputBox = $inputEntry.el
     $inputCenterX = $inputEntry.rect.X + ($inputEntry.rect.Width / 2.0)
 
-    $msgListEntry = $lists | Where-Object {
+    $listPool = if ($lists.Count -gt 0) { $lists } else { $fallbackLists }
+    $msgListEntry = $listPool | Where-Object {
         $cx = $_.rect.X + ($_.rect.Width / 2.0)
         ([Math]::Abs($cx - $inputCenterX) -lt [Math]::Max($inputEntry.rect.Width * 0.65, 180)) -and ($_.rect.Y -lt $inputEntry.rect.Y)
     } | Sort-Object { $_.rect.Width * $_.rect.Height } -Descending | Select-Object -First 1
@@ -294,7 +555,7 @@ function Find-ChatElements([System.Windows.Automation.AutomationElement]$win) {
             ($_.rect.X -ge $inputEntry.rect.X - 40) -and
             ($_.rect.X -le $inputEntry.rect.X + $inputEntry.rect.Width) -and
             ($_.rect.Y -lt $inputEntry.rect.Y) -and
-            ($_.rect.Y -ge $winRect.Y)
+            ($_.rect.Y -ge $winMinY)
         } | Sort-Object { $_.rect.Y }, { $_.rect.X } | Select-Object -First 1
 
         if ($headerEntry) {
@@ -888,28 +1149,82 @@ if ($cmd -eq "stop") {
 
 if ($cmd -eq "doctor") {
     $openSettings = $ScriptArgs -contains "--open-settings"
+    $fastMode = $ScriptArgs -contains "--fast"
     $issues = @()
     $fixSteps = @()
+    $failureReason = $null
     $isAdmin = Test-IsAdmin
-    $proc = Get-WeComProcess
-    $running = ($null -ne $proc)
-    $pidVal = if ($running) { [int]$proc.Id } else { $null }
+    $procs = Get-WeComProcesses
+    $running = ($procs.Count -gt 0)
+    $winSearch = if ($running) { Find-WeComMainWindowInfo $procs } else { [ordered]@{ found = $false; element = $null; winInfo = $null; pid = $null; mainWindowHidden = $false; hiddenMainWindow = $null; popupWindow = $null; candidates = @() } }
+    $pidVal = $winSearch.pid
+    $ownerProc = if ($running) {
+        $m = $procs | Where-Object { $_.Id -eq $pidVal } | Select-Object -First 1
+        if ($m) { $m } else { $procs[0] }
+    } else { $null }
 
     $uacMismatch = $false
-    if ($running) {
-        try { $null = $proc.MainModule.FileName } catch {
+    $wecomExePath = $null
+    $wecomCmdLine = $null
+    $hasForceA11yFlag = $false
+    $launchedMinimized = $false
+
+    if ($running -and $ownerProc) {
+        try {
+            $wecomExePath = [string]$ownerProc.MainModule.FileName
+        } catch {
             $uacMismatch = $true
+            $failureReason = "uac_mismatch"
             $issues += "Permission mismatch: WXWork.exe appears elevated (Administrator), but current shell is not elevated."
             $fixSteps += "请用「以管理员身份运行」打开终端/Agent，或取消企业微信的「以管理员身份运行」设置，确保两者权限级别一致。"
         }
+        if (-not $fastMode -and -not $uacMismatch) {
+            try {
+                $wecomCmdLine = [string](Get-CimInstance Win32_Process -Filter "ProcessId = $($ownerProc.Id)" -ErrorAction Stop).CommandLine
+            } catch {
+                try {
+                    $wecomCmdLine = [string](Get-WmiObject Win32_Process -Filter "ProcessId = $($ownerProc.Id)" -ErrorAction Stop).CommandLine
+                } catch {}
+            }
+            if ($wecomCmdLine) {
+                $hasForceA11yFlag = ($wecomCmdLine -like "*--force-renderer-accessibility*")
+                $launchedMinimized = ($wecomCmdLine -like "*-min*")
+            }
+        }
     } else {
+        $failureReason = "wecom_not_running"
         $issues += "WeCom (WXWork.exe) is not running."
         $fixSteps += "请先启动 Windows 端「企业微信」并登录，打开需要监听的群聊窗口。"
     }
 
-    $win = if ($running -and -not $uacMismatch) { Get-WeComMainWindow $proc } else { $null }
+    $win = if ($running -and -not $uacMismatch) { $winSearch.element } else { $null }
     $mainWinFound = ($null -ne $win)
-    $els = if ($mainWinFound) { Find-ChatElements $win } else { [ordered]@{ found = $false; headerText = ""; messageList = $null; inputBox = $null; uiaNodeCount = 0 } }
+    $selectedHwnd = if ($winSearch.winInfo) { [long]$winSearch.winInfo.Hwnd } else { 0 }
+    $els = if ($mainWinFound) {
+        Find-ChatElements $win $selectedHwnd (-not $fastMode)
+    } else {
+        [ordered]@{ found = $false; headerText = ""; messageList = $null; inputBox = $null; uiaNodeCount = 0; controlTypeCounts = [ordered]@{}; hasCefNode = $false; editCount = 0; listCount = 0; textCount = 0 }
+    }
+
+    $childClasses = @()
+    $hasCefChild = [bool]$els.hasCefNode
+    if ($mainWinFound -and -not $els.found -and -not $fastMode -and $selectedHwnd -ne 0) {
+        try {
+            $chWins = @([Win32Helper]::EnumChildWinInfo((New-Object System.IntPtr($selectedHwnd))))
+            $seenCls = @{}
+            foreach ($cw in $chWins) {
+                $cn = [string]$cw.ClassName
+                if ($cn -and -not $seenCls.ContainsKey($cn)) {
+                    $seenCls[$cn] = $true
+                    $childClasses += $cn
+                    if ($cn -eq "Chrome_RenderWidgetHostHWND" -or $cn -eq "CefBrowserWindow" -or $cn -eq "Chrome_WidgetWin_1" -or $cn -eq "WXWorkWebViewHostWindow") {
+                        $hasCefChild = $true
+                    }
+                }
+            }
+        } catch {}
+    }
+
     $sample = @(if ($els.messageList) { Parse-Messages $els.messageList $els.headerText })
     $msgCount = $sample.Count
     $incoming = @($sample | Where-Object { -not $_.isMe })
@@ -918,12 +1233,34 @@ if ($cmd -eq "doctor") {
         $directChat = -not ($incoming | Where-Object { $_.sender -and $_.sender -ne $els.headerText })
     }
 
+    $exeDisplay = if ($wecomExePath) { $wecomExePath } else { "WXWork.exe" }
     if ($running -and -not $uacMismatch -and -not $mainWinFound) {
-        $issues += "WeCom process is running, but no visible main window was found."
-        $fixSteps += "请从系统托盘点击打开企业微信主窗口（不要最小化到托盘），并停留在目标群聊界面。"
+        if ($winSearch.mainWindowHidden) {
+            $failureReason = "main_window_hidden"
+            $hm = $winSearch.hiddenMainWindow
+            $popupNote = if ($winSearch.popupWindow) { " (popup '$($winSearch.popupWindow.Title)'/$($winSearch.popupWindow.ClassName) was present)" } else { "" }
+            $issues += "WeCom main window (WeWorkWindow, hwnd=$($hm.Hwnd), pid=$($hm.Pid)) exists but is hidden/minimized (Visible=$($hm.Visible), Iconic=$($hm.Iconic))$popupNote."
+            $fixSteps += "企业微信主窗口当前被隐藏或最小化在系统托盘（不是未点群聊，常见于开机 -min 自启、关窗口到托盘或公告弹窗抢占句柄）。请点击屏幕右下角任务栏托盘中的企业微信图标，把主聊天窗口显示到桌面上，再重新运行 doctor。"
+        } else {
+            $failureReason = "main_window_not_found"
+            $issues += "WeCom process is running, but no main chat window (WeWorkWindow) was found."
+            $fixSteps += "请确认企业微信已完成扫码登录并进入主聊天界面（不要停留在登录窗口或最小化到托盘），再重新运行 doctor。"
+        }
     } elseif ($mainWinFound -and -not $els.found) {
-        $issues += "WeCom window found (UIA nodes: $($els.uiaNodeCount)), but chat list or input box could not be read."
-        $fixSteps += "1) 确保企业微信已点进具体群聊页且未最小化；2) 若企业微信未开启辅助功能树，请彻底退出企业微信后，用命令启动：WXWork.exe --force-renderer-accessibility，或开启 Windows 设置 → 辅助功能。"
+        $noChatControls = ($els.editCount -eq 0 -and $els.listCount -eq 0 -and $els.textCount -eq 0)
+        if ($noChatControls -and $hasCefChild) {
+            $failureReason = "cef_accessibility_disabled"
+            $issues += "Visible WeCom main window (WeWorkWindow, hwnd=$selectedHwnd) found, but its CEF/Chromium view only exposes Pane nodes (UIA nodes: $($els.uiaNodeCount), Edit/List/Text: 0)."
+            $fixSteps += "企业微信主窗口已找到，但 CEF 渲染层未开启无障碍树。请先彻底退出企业微信（右键托盘退出），再用命令重启：`"$exeDisplay`" --force-renderer-accessibility ，登录后点开目标会话，再重新运行 doctor。"
+        } elseif ($noChatControls) {
+            $failureReason = "directui_no_uia_tree"
+            $issues += "Visible WeCom main window (WeWorkWindow, hwnd=$selectedHwnd) found, but UIA exposes only $($els.uiaNodeCount) nodes with 0 Edit/List/Text controls (DirectUI/self-drawn UI not exposing UIA tree)."
+            $fixSteps += "企业微信主窗口已定位，但当前 Windows 客户端未向 UIA 暴露内部聊天控件树。请先尝试：1) 彻底退出企业微信后用 `"$exeDisplay`" --force-renderer-accessibility 启动；2) 若重启后仍为 0 个聊天控件，说明该 5.x DirectUI 版本屏蔽了 UIA 树（需要暴露 UIA 的客户端版本或改用 macOS）。"
+        } else {
+            $failureReason = "chat_not_selected"
+            $issues += "WeCom main window is readable (UIA nodes: $($els.uiaNodeCount)), but no active chat message list or input box was found."
+            $fixSteps += "请切到企业微信左侧「消息」页签，并点击进入任意一个具体群聊或私聊窗口，再重新运行 doctor。"
+        }
     }
 
     $pinfo = Read-PidInfo (Get-DefaultPidFile)
@@ -933,9 +1270,11 @@ if ($cmd -eq "doctor") {
     if ($openSettings -and -not $ready -and $mainWinFound -and -not $els.found) {
         try { Start-Process "ms-settings:easeofaccess" } catch {}
     }
-    Write-JsonOut ([ordered]@{
+
+    $outObj = [ordered]@{
         ok = $true
         ready = $ready
+        failureReason = $failureReason
         os = "Windows $([System.Environment]::OSVersion.VersionString)"
         powershell = $PSVersionTable.PSVersion.ToString()
         version = $TOOL_VERSION
@@ -943,7 +1282,12 @@ if ($cmd -eq "doctor") {
         uacMismatch = $uacMismatch
         wecomRunning = $running
         wecomPid = $pidVal
+        wecomExePath = $wecomExePath
+        hasForceA11yFlag = $hasForceA11yFlag
         mainWindowFound = $mainWinFound
+        mainWindowHidden = [bool]$winSearch.mainWindowHidden
+        windowInfo = Format-WinInfoSummary $winSearch.winInfo
+        hiddenMainWindow = Format-WinInfoSummary $winSearch.hiddenMainWindow
         uiaNodeCount = $els.uiaNodeCount
         chatElementsFound = $els.found
         activeGroup = if ($els.headerText) { $els.headerText } else { $null }
@@ -954,7 +1298,13 @@ if ($cmd -eq "doctor") {
         watcherRunning = $watcherRunning
         issues = [object[]]@($issues)
         fixSteps = [object[]]@($fixSteps)
-    })
+    }
+    if (-not $ready -and -not $fastMode) {
+        $outObj["controlTypeCounts"] = $els.controlTypeCounts
+        $outObj["childWindowClasses"] = [object[]]@($childClasses)
+        $outObj["candidateWindows"] = [object[]]@($winSearch.candidates)
+    }
+    Write-JsonOut $outObj
     if ($ready) { exit 0 } else { exit 2 }
 }
 
@@ -995,7 +1345,7 @@ switch ($cmd) {
             Write-JsonOut ([ordered]@{ ok = $false; activeGroup = $null; messages = @(); inputValue = $null; error = "Could not locate chat elements. Run doctor first." })
             exit 1
         }
-        $msgs = @(Parse-Messages $els.messageList)
+        $msgs = @(Parse-Messages $els.messageList $els.headerText)
         $inp = Get-ElementText $els.inputBox
         Write-JsonOut ([ordered]@{ ok = $true; activeGroup = $els.headerText; messages = [object[]]@($msgs); inputValue = $inp; error = $null })
     }
