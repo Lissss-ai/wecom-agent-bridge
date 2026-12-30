@@ -229,6 +229,21 @@ public static class Win32Helper {
         return src.Clone(rect, PixelFormat.Format32bppArgb);
     }
 
+    public static Bitmap ScaleBitmap(Bitmap src, double scale) {
+        if (src == null || scale <= 1.02) return null;
+        int nw = Math.Max(1, (int)Math.Round(src.Width * scale));
+        int nh = Math.Max(1, (int)Math.Round(src.Height * scale));
+        Bitmap dst = new Bitmap(nw, nh, PixelFormat.Format32bppArgb);
+        using (Graphics g = Graphics.FromImage(dst)) {
+            g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.HighQuality;
+            g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+            g.CompositingQuality = System.Drawing.Drawing2D.CompositingQuality.HighQuality;
+            g.DrawImage(src, new Rectangle(0, 0, nw, nh), new Rectangle(0, 0, src.Width, src.Height), GraphicsUnit.Pixel);
+        }
+        return dst;
+    }
+
     private static int GetLum(byte[] buf, int stride, int x, int y) {
         int idx = y * stride + x * 4;
         return (buf[idx] + buf[idx + 1] * 2 + buf[idx + 2]) >> 2;
@@ -416,7 +431,7 @@ public static class Win32Helper {
 
 [Win32Helper]::EnableDpiAwareness()
 
-$TOOL_VERSION = "2.4.0"
+$TOOL_VERSION = "2.4.1"
 $ScriptArgs = @($args)
 $cmd = if ($ScriptArgs.Length -gt 0) { [string]$ScriptArgs[0] } else { "doctor" }
 
@@ -944,7 +959,7 @@ function Normalize-OcrText([string]$raw) {
 
 function Normalize-ChatNameKey([string]$name) {
     if (-not $name) { return "" }
-    $s = $name -replace '（', '(' -replace '）', ')' -replace '\s+', ''
+    $s = $name -replace '[\s\(\)（）\[【\]】·\.\-_]+', ''
     return $s.Trim().ToLowerInvariant()
 }
 
@@ -954,16 +969,47 @@ function Test-ChatNameMatch([string]$actual, [string]$target) {
     $a = Normalize-ChatNameKey $actual
     $t = Normalize-ChatNameKey $target
     if (-not $a -or -not $t) { return $false }
-    return ($a -eq $t -or $a.Contains($t) -or $t.Contains($a))
+    if ($a -eq $t -or $a.Contains($t) -or $t.Contains($a)) { return $true }
+    # OCR resilience: allow 1-2 dropped/swapped chars when leading prefix matches (e.g. 李响大猫 vs 李响大熊猫)
+    $minLen = [Math]::Min($a.Length, $t.Length)
+    $maxLen = [Math]::Max($a.Length, $t.Length)
+    if ($minLen -ge 3 -and $a.Substring(0, 2) -eq $t.Substring(0, 2)) {
+        $common = 0
+        $tChars = @($t.ToCharArray())
+        $used = @{}
+        for ($i = 0; $i -lt $a.Length; $i++) {
+            $ch = $a[$i]
+            for ($j = 0; $j -lt $tChars.Length; $j++) {
+                if (-not $used.ContainsKey($j) -and $tChars[$j] -eq $ch) {
+                    $used[$j] = $true
+                    $common++
+                    break
+                }
+            }
+        }
+        if (($common / [double]$maxLen) -ge 0.70) { return $true }
+    }
+    return $false
 }
 
 function Invoke-OcrOnBitmap([System.Drawing.Bitmap]$bmp) {
     $lines = @()
     if (-not $bmp -or -not $script:OcrEngine) { return $lines }
-    $ms = $null; $ras = $null; $sb = $null
+    $ms = $null; $ras = $null; $sb = $null; $scaledBmp = $null
     try {
+        # 2x HighQualityBicubic upscaling dramatically improves WinRT OCR accuracy on small Chinese/code UI fonts
+        $maxDim = [Math]::Max($bmp.Width, $bmp.Height)
+        $scale = if ($maxDim -lt 1200) { 2.0 } elseif ($maxDim -lt 1800) { [Math]::Min(2.0, 2400.0 / [double]$maxDim) } else { 1.0 }
+        $ocrBmp = $bmp
+        if ($scale -gt 1.05) {
+            $scaledBmp = [Win32Helper]::ScaleBitmap($bmp, $scale)
+            if ($scaledBmp) { $ocrBmp = $scaledBmp } else { $scale = 1.0 }
+        } else {
+            $scale = 1.0
+        }
+
         $ms = New-Object System.IO.MemoryStream
-        $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Bmp)
+        $ocrBmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Bmp)
         $ms.Position = 0
         $ras = [System.IO.WindowsRuntimeStreamExtensions]::AsRandomAccessStream($ms)
         $dec = Invoke-WinRTAsync ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($ras)) ([Windows.Graphics.Imaging.BitmapDecoder])
@@ -994,10 +1040,10 @@ function Invoke-OcrOnBitmap([System.Drawing.Bitmap]$bmp) {
                 if ([double]::IsInfinity($minX)) { continue }
                 $lines += [pscustomobject]@{
                     text = $txt
-                    x = [int]$minX
-                    y = [int]$minY
-                    w = [int][Math]::Max(1, $maxX - $minX)
-                    h = [int][Math]::Max(1, $maxY - $minY)
+                    x = [int][Math]::Round($minX / $scale)
+                    y = [int][Math]::Round($minY / $scale)
+                    w = [int][Math]::Max(1, [Math]::Round(($maxX - $minX) / $scale))
+                    h = [int][Math]::Max(1, [Math]::Round(($maxY - $minY) / $scale))
                 }
             }
         }
@@ -1005,6 +1051,7 @@ function Invoke-OcrOnBitmap([System.Drawing.Bitmap]$bmp) {
         if ($sb) { try { $sb.Dispose() } catch {} }
         if ($ras) { try { $ras.Dispose() } catch {} }
         if ($ms) { try { $ms.Dispose() } catch {} }
+        if ($scaledBmp) { try { $scaledBmp.Dispose() } catch {} }
     }
     return @($lines | Sort-Object y, x)
 }
