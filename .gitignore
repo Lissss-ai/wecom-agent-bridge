@@ -1,0 +1,6 @@
+backends/wecom_bridge_mac
+.wecom*
+*state*.json
+*.log
+.DS_Store
+__pycache__/

@@ -1,0 +1,1302 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WeCom Bridge · 控制台（测试版未验证）</title>
+  <style>
+    :root {
+      --bg: #f6f6f7;
+      --card: #ffffff;
+      --subtle: #f2f3f5;
+      --border: rgba(15, 23, 42, 0.075);
+      --border-strong: rgba(15, 23, 42, 0.14);
+      --ink: #111113;
+      --ink-2: #52555e;
+      --ink-3: #8c919e;
+      --green: #16a34a;
+      --green-bg: rgba(22, 163, 74, 0.10);
+      --amber: #b45309;
+      --amber-bg: rgba(217, 119, 6, 0.10);
+      --red: #dc2626;
+      --red-bg: rgba(220, 38, 38, 0.09);
+
+      --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+      --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+      --radius: 18px;
+      --radius-sm: 12px;
+      --shadow: 0 1px 2px rgba(15, 23, 42, 0.03), 0 6px 20px rgba(15, 23, 42, 0.035);
+    }
+
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      -webkit-font-smoothing: antialiased;
+      line-height: 1.5;
+      min-height: 100vh;
+      padding-bottom: 56px;
+    }
+
+    /* Sticky Translucent Header */
+    .header {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      background: rgba(246, 246, 247, 0.8);
+      backdrop-filter: saturate(180%) blur(18px);
+      -webkit-backdrop-filter: saturate(180%) blur(18px);
+      border-bottom: 1px solid var(--border);
+    }
+    .header-inner {
+      max-width: 740px;
+      margin: 0 auto;
+      padding: 13px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .mark {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      background: var(--ink);
+      color: #fff;
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+    }
+    .brand-title {
+      font-size: 14.5px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .beta-pill {
+      font-size: 11px;
+      font-weight: 550;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--amber-bg);
+      color: var(--amber);
+    }
+    .header-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 550;
+      color: var(--ink-2);
+      background: var(--card);
+      border: 1px solid var(--border);
+      padding: 5px 10px;
+      border-radius: 999px;
+      font-variant-numeric: tabular-nums;
+    }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--ink-3);
+      transition: background-color 180ms ease;
+    }
+    .dot.live {
+      background: var(--green);
+      animation: breathe 2.4s ease-in-out infinite;
+    }
+    .dot.warn { background: var(--amber); }
+    @keyframes breathe {
+      0%, 100% { box-shadow: 0 0 0 2px rgba(22, 163, 74, 0.18); }
+      50% { box-shadow: 0 0 0 5px rgba(22, 163, 74, 0.05); }
+    }
+
+    /* Main Column */
+    .shell {
+      max-width: 740px;
+      margin: 22px auto 0;
+      padding: 0 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    /* Cards */
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      box-shadow: var(--shadow);
+      overflow: hidden;
+      opacity: 0;
+      transform: translateY(8px) scale(0.992);
+      animation: enter 320ms var(--ease-out) forwards;
+    }
+    .card:nth-child(2) { animation-delay: 45ms; }
+    .card:nth-child(3) { animation-delay: 90ms; }
+    .card:nth-child(4) { animation-delay: 135ms; }
+    @keyframes enter {
+      to { opacity: 1; transform: translateY(0) scale(1); }
+    }
+    .card-pad { padding: 18px 20px; }
+
+    /* Buttons */
+    .btn {
+      appearance: none;
+      border: 1px solid var(--border-strong);
+      background: var(--card);
+      color: var(--ink);
+      font-family: inherit;
+      font-size: 12.5px;
+      font-weight: 550;
+      padding: 6px 12px;
+      border-radius: 999px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      white-space: nowrap;
+      transition: transform 140ms var(--ease-out), background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+    }
+    .btn:active { transform: scale(0.97); transition: transform 90ms ease-out; }
+    @media (hover: hover) and (pointer: fine) {
+      .btn:hover { background: var(--subtle); border-color: rgba(15, 23, 42, 0.22); }
+    }
+    .btn-dark { background: var(--ink); border-color: var(--ink); color: #fff; }
+    @media (hover: hover) and (pointer: fine) {
+      .btn-dark:hover { background: #27272a; border-color: #27272a; }
+    }
+    .btn-danger { background: var(--red-bg); border-color: rgba(220, 38, 38, 0.18); color: var(--red); }
+    @media (hover: hover) and (pointer: fine) {
+      .btn-danger:hover { background: var(--red); border-color: var(--red); color: #fff; }
+    }
+    .btn-ghost { border-color: transparent; background: transparent; color: var(--ink-2); }
+    @media (hover: hover) and (pointer: fine) {
+      .btn-ghost:hover { background: var(--subtle); color: var(--ink); border-color: transparent; }
+    }
+    .btn-icon { padding: 6px; width: 30px; height: 30px; }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; transform: none; }
+
+    .btn-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      transition: opacity 130ms ease, filter 130ms ease;
+    }
+    .btn-label.morphing { opacity: 0.4; filter: blur(2px); }
+
+    /* Section Head */
+    .sec-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .sec-title {
+      font-size: 13.5px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin: 0;
+    }
+    .sec-sub {
+      font-size: 12px;
+      color: var(--ink-3);
+    }
+
+    /* Card 1: Top Active Watch List */
+    .watch-list {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      overflow: hidden;
+    }
+    .watch-row {
+      padding: 13px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: var(--card);
+    }
+    .watch-row + .watch-row { border-top: 1px solid var(--border); }
+    .watch-main {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    .watch-name {
+      font-size: 14px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .watch-meta {
+      font-size: 12px;
+      color: var(--ink-3);
+      margin-top: 2px;
+      font-variant-numeric: tabular-nums;
+    }
+    .watch-empty {
+      padding: 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 12.5px;
+      color: var(--ink-2);
+      background: #fafafa;
+    }
+
+    /* Group Quick Switcher Rail */
+    .group-bar {
+      margin-top: 14px;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+    }
+    .group-bar-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 8px;
+      font-size: 12px;
+      color: var(--ink-3);
+    }
+    .group-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .group-pill {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: var(--subtle);
+      color: var(--ink-2);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      padding: 5px 11px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: transform 120ms var(--ease-out), background-color 160ms ease, color 160ms ease, border-color 160ms ease;
+    }
+    .group-pill:active { transform: scale(0.96); }
+    @media (hover: hover) and (pointer: fine) {
+      .group-pill:hover { border-color: var(--border-strong); color: var(--ink); }
+    }
+    .group-pill.active {
+      background: var(--ink);
+      border-color: var(--ink);
+      color: #fff;
+    }
+    .alert-strip {
+      margin-top: 12px;
+      padding: 10px 13px;
+      border-radius: var(--radius-sm);
+      background: var(--amber-bg);
+      color: #92400e;
+      font-size: 12px;
+      line-height: 1.55;
+      display: none;
+    }
+    .alert-strip.show { display: block; }
+
+    /* Card 2: Switchable Example Card */
+    .tip-line {
+      font-size: 12.5px;
+      color: var(--ink-2);
+      line-height: 1.6;
+      margin: 0 0 12px;
+    }
+    .tip-line strong { color: var(--ink); font-weight: 600; }
+
+    .tab-bar {
+      position: relative;
+      display: inline-flex;
+      background: var(--subtle);
+      padding: 3px;
+      border-radius: 11px;
+      gap: 2px;
+      max-width: 100%;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    .tab-bar::-webkit-scrollbar { display: none; }
+    .tab-thumb {
+      position: absolute;
+      top: 3px;
+      left: 0;
+      height: calc(100% - 6px);
+      background: var(--card);
+      border-radius: 8px;
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+      transition: transform 220ms var(--ease-out), width 220ms var(--ease-out);
+      pointer-events: none;
+    }
+    .tab-btn {
+      position: relative;
+      z-index: 1;
+      border: none;
+      background: transparent;
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 550;
+      color: var(--ink-2);
+      padding: 6px 12px;
+      border-radius: 8px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: color 160ms ease;
+    }
+    .tab-btn.active { color: var(--ink); }
+
+    .example-stage {
+      margin-top: 12px;
+      padding: 14px 16px;
+      border-radius: var(--radius-sm);
+      background: #fafafa;
+      border: 1px solid var(--border);
+      transition: opacity 160ms var(--ease-out), transform 180ms var(--ease-out), filter 160ms ease;
+    }
+    .example-stage.swapping {
+      opacity: 0;
+      transform: translateY(4px);
+      filter: blur(2px);
+    }
+    .example-prompt {
+      margin: 0;
+      font-size: 13px;
+      line-height: 1.65;
+      color: var(--ink);
+    }
+    .example-foot {
+      margin-top: 12px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .example-flow {
+      font-size: 11.5px;
+      color: var(--ink-3);
+    }
+
+    /* Smooth Collapsible Cards */
+    .acc-trigger {
+      width: 100%;
+      border: none;
+      background: transparent;
+      padding: 16px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      cursor: pointer;
+      font-family: inherit;
+      text-align: left;
+      color: var(--ink);
+      transition: background-color 150ms ease;
+    }
+    @media (hover: hover) and (pointer: fine) {
+      .acc-trigger:hover { background: rgba(15, 23, 42, 0.02); }
+    }
+    .acc-trigger:active { background: rgba(15, 23, 42, 0.035); }
+    .acc-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    .acc-icon { color: var(--ink-2); display: grid; place-items: center; flex-shrink: 0; }
+    .acc-title { font-size: 13.5px; font-weight: 600; letter-spacing: -0.01em; }
+    .acc-sub { font-size: 12px; color: var(--ink-3); margin-top: 1px; }
+    .acc-right { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+    .chevron { color: var(--ink-3); transition: transform 240ms var(--ease-out); }
+    .acc-card[data-open="true"] > .acc-trigger .chevron { transform: rotate(180deg); }
+
+    .acc-panel {
+      display: grid;
+      grid-template-rows: 0fr;
+      transition: grid-template-rows 240ms var(--ease-drawer);
+    }
+    .acc-card[data-open="true"] > .acc-panel { grid-template-rows: 1fr; }
+    .acc-inner {
+      overflow: hidden;
+      opacity: 0;
+      transform: translateY(-4px);
+      transition: opacity 180ms ease-out, transform 240ms var(--ease-out);
+    }
+    .acc-card[data-open="true"] > .acc-panel > .acc-inner {
+      opacity: 1;
+      transform: translateY(0);
+    }
+    .acc-body { padding: 2px 20px 18px; }
+
+    /* Segmented Control (Builder) */
+    .seg-wrap {
+      position: relative;
+      display: inline-grid;
+      grid-template-columns: 1fr 1fr;
+      background: var(--subtle);
+      padding: 3px;
+      border-radius: 999px;
+      margin-bottom: 14px;
+      min-width: 220px;
+    }
+    .seg-thumb {
+      position: absolute;
+      top: 3px;
+      left: 3px;
+      width: calc(50% - 3px);
+      height: calc(100% - 6px);
+      background: var(--card);
+      border-radius: 999px;
+      box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+      transition: transform 220ms var(--ease-out);
+      pointer-events: none;
+    }
+    .seg-wrap[data-active="chat"] .seg-thumb { transform: translateX(100%); }
+    .seg-btn {
+      position: relative;
+      z-index: 1;
+      border: none;
+      background: transparent;
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 550;
+      color: var(--ink-2);
+      padding: 6px 14px;
+      cursor: pointer;
+      transition: color 160ms ease;
+    }
+    .seg-btn.active { color: var(--ink); }
+
+    /* Minimal Form */
+    .form-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+    @media (max-width: 560px) { .form-grid { grid-template-columns: 1fr; } }
+    .field { display: flex; flex-direction: column; gap: 5px; }
+    .field.full { grid-column: 1 / -1; }
+    .field label { font-size: 11.5px; font-weight: 550; color: var(--ink-2); }
+    .input-row { display: flex; gap: 6px; }
+    .input, select {
+      width: 100%;
+      font-family: inherit;
+      font-size: 12.5px;
+      padding: 8px 11px;
+      border-radius: 10px;
+      border: 1px solid var(--border-strong);
+      background: var(--card);
+      color: var(--ink);
+      outline: none;
+      transition: border-color 150ms ease, box-shadow 150ms ease;
+    }
+    .input:focus, select:focus {
+      border-color: var(--ink);
+      box-shadow: 0 0 0 3px rgba(17, 17, 19, 0.06);
+    }
+    .preview {
+      margin-top: 12px;
+      padding: 12px 14px;
+      border-radius: var(--radius-sm);
+      background: #141518;
+      color: #f4f4f5;
+      font-size: 12.5px;
+      line-height: 1.65;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    /* Diagnostics & Chat */
+    .pill {
+      font-size: 11px;
+      font-weight: 550;
+      padding: 2px 8px;
+      border-radius: 999px;
+    }
+    .pill-ok { background: var(--green-bg); color: var(--green); }
+    .pill-warn { background: var(--amber-bg); color: var(--amber); }
+    .pill-err { background: var(--red-bg); color: var(--red); }
+
+    .diag-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .diag-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: 8px;
+      background: var(--subtle);
+      font-size: 12px;
+      color: var(--ink-2);
+    }
+    .chat-box {
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+      background: #fbfbfc;
+      padding: 12px;
+      max-height: 220px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .msg { display: flex; flex-direction: column; max-width: 82%; }
+    .msg.me { align-self: flex-end; align-items: flex-end; }
+    .msg.other { align-self: flex-start; align-items: flex-start; }
+    .msg-who { font-size: 10.5px; color: var(--ink-3); margin-bottom: 2px; padding: 0 3px; }
+    .msg-bubble { padding: 7px 11px; border-radius: 12px; font-size: 12.5px; line-height: 1.48; word-break: break-word; }
+    .msg.other .msg-bubble { background: var(--card); border: 1px solid var(--border); }
+    .msg.me .msg-bubble { background: var(--ink); color: #fff; }
+    .quick-row { margin-top: 10px; display: flex; gap: 8px; }
+
+    /* Footer */
+    .footer {
+      max-width: 740px;
+      margin: 20px auto 0;
+      padding: 0 20px;
+      text-align: center;
+      font-size: 11.5px;
+      color: var(--ink-3);
+    }
+
+    /* Toast */
+    .toast {
+      position: fixed;
+      bottom: 24px;
+      left: 50%;
+      transform: translateX(-50%) translateY(10px) scale(0.96);
+      background: var(--ink);
+      color: #fff;
+      font-size: 12.5px;
+      font-weight: 500;
+      padding: 9px 16px;
+      border-radius: 999px;
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.18);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 160ms var(--ease-out), transform 200ms var(--ease-out);
+      z-index: 60;
+    }
+    .toast.show { opacity: 1; transform: translateX(-50%) translateY(0) scale(1); }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 100ms !important;
+      }
+      .card { opacity: 1; transform: none; }
+    }
+  </style>
+</head>
+<body>
+  <header class="header">
+    <div class="header-inner">
+      <div class="brand">
+        <div class="mark" aria-hidden="true">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>
+          </svg>
+        </div>
+        <div class="brand-title">
+          <span>WeCom Bridge</span>
+          <span class="beta-pill">测试版 · 未验证</span>
+        </div>
+      </div>
+
+      <div class="header-right">
+        <div class="status-pill">
+          <span class="dot" id="topDot"></span>
+          <span id="topStatus">连接中</span>
+        </div>
+        <button class="btn btn-ghost btn-icon" id="btnRefresh" title="刷新状态" aria-label="刷新状态">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="shell">
+
+    <!-- Card 1: Top Active Watch List + Instant Background Group Switcher -->
+    <section class="card card-pad">
+      <div class="sec-head">
+        <h2 class="sec-title">正在监听</h2>
+        <span class="sec-sub" id="watchCountLabel">检测中…</span>
+      </div>
+
+      <div class="watch-list" id="watchList">
+        <div class="watch-empty">正在读取本机监听进程…</div>
+      </div>
+
+      <div class="group-bar">
+        <div class="group-bar-head">
+          <span>企业微信当前群聊（点击可后台直接切换）</span>
+          <span id="activeGroupHint" style="color:var(--ink); font-weight:550;">—</span>
+        </div>
+        <div class="group-pills" id="groupPills">
+          <span class="sec-sub">正在读取左侧群列表…</span>
+        </div>
+      </div>
+
+      <div class="alert-strip" id="alertStrip"></div>
+      <div style="margin-top:10px; display:none;" id="openSettingsWrap">
+        <button class="btn btn-dark" id="btnOpenSettings">打开系统「辅助功能」设置</button>
+      </div>
+    </section>
+
+    <!-- Card 2: Single Switchable Example Card -->
+    <section class="card card-pad">
+      <div class="sec-head" style="margin-bottom:8px;">
+        <h2 class="sec-title">对 Agent 说话示例</h2>
+        <span class="sec-sub">点击标签切换场景</span>
+      </div>
+
+      <p class="tip-line">
+        直接用大白话告诉 Agent：<strong>在某群检测到某关键词后，如何传参、调用什么接口、取什么返回值发回群里</strong>，无需写死代码。
+      </p>
+
+      <div class="tab-bar" id="exampleTabs">
+        <div class="tab-thumb" id="exampleThumb"></div>
+      </div>
+
+      <div class="example-stage" id="exampleStage">
+        <p class="example-prompt" id="examplePrompt"></p>
+        <div class="example-foot">
+          <span class="example-flow" id="exampleFlow"></span>
+          <button class="btn btn-dark" id="btnCopyExample" type="button">
+            <span class="btn-label">复制给 Agent</span>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Card 3: Collapsible Custom Prompt Builder (Collapsed by default) -->
+    <section class="card acc-card" data-open="false" id="cardBuilder">
+      <button class="acc-trigger" type="button" data-toggle="cardBuilder">
+        <div class="acc-left">
+          <span class="acc-icon" aria-hidden="true">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/>
+              <line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/>
+              <line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/>
+              <line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/>
+            </svg>
+          </span>
+          <div>
+            <div class="acc-title">自定义指令生成器</div>
+            <div class="acc-sub">自定义群名、关键词、接口传参或性格语气</div>
+          </div>
+        </div>
+        <div class="acc-right">
+          <svg class="chevron" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="6 9 12 15 18 9"/>
+          </svg>
+        </div>
+      </button>
+
+      <div class="acc-panel">
+        <div class="acc-inner">
+          <div class="acc-body">
+            <div class="seg-wrap" id="segWrap" data-active="api">
+              <div class="seg-thumb"></div>
+              <button class="seg-btn active" type="button" data-tab="api">接口联动</button>
+              <button class="seg-btn" type="button" data-tab="chat">日常值班</button>
+            </div>
+
+            <div class="form-grid">
+              <div class="field">
+                <label>监听群名（点右侧按钮直接切换企微窗口）</label>
+                <div class="input-row">
+                  <input class="input" id="fGroup" list="chatDatalist" value="今日打卡" placeholder="输入或选择群名" />
+                  <datalist id="chatDatalist"></datalist>
+                  <button class="btn" id="btnSwitchInputGroup" type="button">切换企微</button>
+                </div>
+              </div>
+              <div class="field">
+                <label>唤醒词 / 起名（留空默认 @自己 或喊名字）</label>
+                <input class="input" id="fTrigger" placeholder="如：验证码、小助" />
+              </div>
+
+              <div class="field api-only">
+                <label>提取什么参数</label>
+                <input class="input" id="fParam" value="手机号" placeholder="如：手机号、订单号" />
+              </div>
+              <div class="field api-only">
+                <label>调用哪个接口</label>
+                <input class="input" id="fApi" value="xxxx/xxxx" placeholder="如：https://api.example.com/code?phone={手机号}" />
+              </div>
+              <div class="field full api-only">
+                <label>取什么返回值发回群里</label>
+                <input class="input" id="fReturn" value="取返回值里的 code 字段发过去" />
+              </div>
+
+              <div class="field chat-only" style="display:none;">
+                <label>性格与语气</label>
+                <select id="fTone">
+                  <option value="自然风趣、简短机灵">自然风趣 · 简短机灵</option>
+                  <option value="幽默接梗、轻松活跃">幽默接梗 · 轻松活跃</option>
+                  <option value="专业克制、直给结论">专业正式 · 清晰克制</option>
+                  <option value="温和耐心、礼貌周到">温和耐心 · 礼貌周到</option>
+                  <option value="尽量模仿我平时的说话习惯">模仿本人 · 无感代班</option>
+                </select>
+              </div>
+              <div class="field chat-only" style="display:none;">
+                <label>附加规则（可选）</label>
+                <input class="input" id="fExtra" placeholder="如：需要写 HTML 工具时可直接发群" />
+              </div>
+            </div>
+
+            <div class="preview" id="promptPreview"></div>
+
+            <div style="margin-top:12px; display:flex; justify-content:flex-end;">
+              <button class="btn btn-dark" id="btnCopyBuilt" type="button">
+                <span class="btn-label">复制这段指令</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Card 4: Collapsible Live Chat Preview & Permission Diagnostics -->
+    <section class="card acc-card" data-open="false" id="cardLive">
+      <button class="acc-trigger" type="button" data-toggle="cardLive">
+        <div class="acc-left">
+          <span class="acc-icon" aria-hidden="true">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>
+            </svg>
+          </span>
+          <div>
+            <div class="acc-title">实时群聊画面与权限体检</div>
+            <div class="acc-sub" id="liveSummary">展开查看当前群消息、快速测试发送与系统权限</div>
+          </div>
+        </div>
+        <div class="acc-right">
+          <span class="pill pill-warn" id="livePill">检测中</span>
+          <svg class="chevron" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="6 9 12 15 18 9"/>
+          </svg>
+        </div>
+      </button>
+
+      <div class="acc-panel">
+        <div class="acc-inner">
+          <div class="acc-body">
+            <div class="diag-bar">
+              <div class="diag-chip"><span>系统权限</span><span class="pill pill-warn" id="chkPerm">检测中</span></div>
+              <div class="diag-chip"><span>企业微信</span><span class="pill pill-warn" id="chkWecom">检测中</span></div>
+              <div class="diag-chip"><span>静默写入</span><span class="pill pill-warn" id="chkInput">检测中</span></div>
+            </div>
+
+            <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:8px;">
+              <span class="sec-sub">当前画面：<strong id="chatHeaderName" style="color:var(--ink);">—</strong></span>
+              <select id="chatSwitchSelect" style="width:auto; padding:4px 10px; font-size:12px;"></select>
+            </div>
+
+            <div class="chat-box" id="chatFeed">
+              <div style="text-align:center; color:var(--ink-3); font-size:12px; padding:18px 0;">暂无可读消息</div>
+            </div>
+
+            <div class="quick-row">
+              <input class="input" id="quickInput" placeholder="输入测试消息，后台静默发往当前群…" />
+              <button class="btn btn-dark" id="btnQuickSend" type="button">发送</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+  </main>
+
+  <footer class="footer">
+    测试版 · 未验证（Beta / Unverified） · 仅供本地效率实验，请勿在群内泄露密码、私钥或未授权发送私密文件。
+  </footer>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const CHECK_SVG = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`;
+
+    const EXAMPLES = [
+      {
+        id: "sms",
+        label: "验证码查接口",
+        flow: "关键词触发 → 提取手机号 → 调用接口 → 取 code 发群",
+        prompt: (g) => `监听「${g}」群：有人说“验证码”并且说了一个手机号，你就提取手机号作为参数去调用 xxxx/xxxx 接口，取返回值里的 code 字段给他发过去。`
+      },
+      {
+        id: "order",
+        label: "查订单 / 工单",
+        flow: "关键词触发 → 提取单号 → 请求查询 API → 3 行摘要回复",
+        prompt: (g) => `监听「${g}」群：有人说“查订单”并带了订单号时，提取订单号调用内部查询接口，取出 status、amount 和更新时间，整理成 3 行发回群里。`
+      },
+      {
+        id: "persona",
+        label: "起名与性格值班",
+        flow: "喊外号或 @我 → 按设定语气回复 → 随时说停就停",
+        prompt: (g) => `监听「${g}」群：你在群里叫“小助”，有人喊“小助”或 @我（或提到我名字）时，用幽默简短、靠谱同事的语气自然回复；我说“停了”就立刻停止。`
+      },
+      {
+        id: "tool",
+        label: "现场写工具发群",
+        flow: "收到需求 → 写单文件 HTML → send-file 直发群",
+        prompt: (g) => `监听「${g}」群：有人 @我 让我写网页小工具或小游戏时，当场写好单文件 HTML 并直接发进群（仅允许发送你当场新写的文件）。`
+      }
+    ];
+
+    const state = {
+      connected: false,
+      baseDir: "",
+      activeGroup: "今日打卡",
+      chatList: [],
+      exampleIdx: 0,
+      builderTab: "api",
+      switching: false
+    };
+
+    const $ = (id) => document.getElementById(id);
+
+    function escapeHtml(s) {
+      return String(s || "").replace(/[&<>"']/g, c => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;" }[c]));
+    }
+
+    function showToast(msg) {
+      const t = $("toast");
+      t.textContent = msg;
+      t.classList.add("show");
+      clearTimeout(showToast._t);
+      showToast._t = setTimeout(() => t.classList.remove("show"), 2000);
+    }
+
+    function morphButton(btn, doneText = "已复制") {
+      const label = btn.querySelector(".btn-label");
+      if (!label) return;
+      if (!btn.dataset.orig) btn.dataset.orig = label.innerHTML;
+      clearTimeout(btn._mt1);
+      clearTimeout(btn._mt2);
+      label.classList.add("morphing");
+      btn._mt1 = setTimeout(() => {
+        label.innerHTML = `${CHECK_SVG}<span>${doneText}</span>`;
+        label.classList.remove("morphing");
+      }, 100);
+      btn._mt2 = setTimeout(() => {
+        label.classList.add("morphing");
+        setTimeout(() => {
+          label.innerHTML = btn.dataset.orig;
+          label.classList.remove("morphing");
+        }, 100);
+      }, 1500);
+    }
+
+    async function copyText(text, btn) {
+      try {
+        await navigator.clipboard.writeText(text);
+      } catch {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        ta.remove();
+      }
+      if (btn) morphButton(btn);
+      showToast("已复制，直接发给 Agent 即可");
+    }
+
+    function formatDuration(iso) {
+      if (!iso) return "";
+      const sec = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
+      if (sec < 60) return `${sec}s`;
+      const m = Math.floor(sec / 60), s = sec % 60;
+      return m < 60 ? `${m}m ${s}s` : `${Math.floor(m / 60)}h ${m % 60}m`;
+    }
+
+    /* Example Tabs with Sliding Thumb + Blur Crossfade */
+    function initExampleTabs() {
+      const bar = $("exampleTabs");
+      EXAMPLES.forEach((ex, idx) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "tab-btn" + (idx === 0 ? " active" : "");
+        btn.textContent = ex.label;
+        btn.dataset.idx = String(idx);
+        btn.addEventListener("click", () => selectExample(idx, true));
+        bar.appendChild(btn);
+      });
+      renderExampleContent(false);
+      requestAnimationFrame(positionExampleThumb);
+    }
+
+    function positionExampleThumb() {
+      const bar = $("exampleTabs");
+      const active = bar.querySelector(".tab-btn.active");
+      const thumb = $("exampleThumb");
+      if (!active || !thumb) return;
+      thumb.style.width = active.offsetWidth + "px";
+      thumb.style.transform = `translateX(${active.offsetLeft}px)`;
+    }
+
+    function selectExample(idx, animate) {
+      if (idx === state.exampleIdx && animate) return;
+      state.exampleIdx = idx;
+      $("exampleTabs").querySelectorAll(".tab-btn").forEach((b, i) => b.classList.toggle("active", i === idx));
+      positionExampleThumb();
+      renderExampleContent(animate);
+    }
+
+    function renderExampleContent(animate) {
+      const ex = EXAMPLES[state.exampleIdx];
+      const stage = $("exampleStage");
+      const g = state.activeGroup || "今日打卡";
+      if (!animate) {
+        $("examplePrompt").textContent = ex.prompt(g);
+        $("exampleFlow").textContent = ex.flow;
+        return;
+      }
+      stage.classList.add("swapping");
+      clearTimeout(renderExampleContent._t);
+      renderExampleContent._t = setTimeout(() => {
+        $("examplePrompt").textContent = ex.prompt(g);
+        $("exampleFlow").textContent = ex.flow;
+        stage.classList.remove("swapping");
+      }, 120);
+    }
+
+    /* Builder Prompt */
+    function buildPrompt() {
+      const prefix = state.baseDir
+        ? `读取 ${state.baseDir}/AGENT_START.md 并先检查权限。\n`
+        : `先读取工具包里的 AGENT_START.md 并检查权限。\n`;
+      const group = ($("fGroup").value || state.activeGroup || "今日打卡").trim();
+      const trigger = ($("fTrigger").value || "").trim();
+      const when = trigger ? `检测到关键词或称呼「${trigger}」时` : `有人 @我 或提到我名字时`;
+
+      if (state.builderTab === "api") {
+        const param = ($("fParam").value || "手机号").trim();
+        const api = ($("fApi").value || "xxxx/xxxx").trim();
+        const ret = ($("fReturn").value || "取 code 字段发过去").trim();
+        return `${prefix}后台监听企业微信「${group}」群：当${when}，提取「${param}」作为参数调用 ${api} 接口，${ret}。我说停了就立刻停止。`;
+      }
+      const tone = $("fTone").value;
+      const extra = ($("fExtra").value || "").trim();
+      return `${prefix}后台监听企业微信「${group}」群：当${when}，用「${tone}」的语气回复。${extra ? extra + "。" : ""}我说停了就立刻停止。`;
+    }
+
+    function updatePreview() {
+      $("promptPreview").textContent = buildPrompt();
+    }
+
+    /* Real Background Group Switching */
+    async function switchWeComGroup(targetGroup) {
+      const g = (targetGroup || "").trim();
+      if (!g) return;
+      if (!state.connected) {
+        state.activeGroup = g;
+        $("fGroup").value = g;
+        renderExampleContent(false);
+        updatePreview();
+        showToast("静态模式：已更新指令群名");
+        return;
+      }
+      if (state.switching) return;
+      state.switching = true;
+      showToast(`正在后台切换企业微信到「${g}」…`);
+      try {
+        const res = await fetch("/api/switch-group", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ group: g })
+        });
+        const data = await res.json();
+        if (data.ok) {
+          const actual = data.activeGroup || g;
+          state.activeGroup = actual;
+          $("fGroup").value = actual;
+          renderExampleContent(false);
+          updatePreview();
+          await poll();
+          showToast(`已切换企业微信到「${actual}」`);
+        } else {
+          showToast(data.error || "切换失败");
+        }
+      } catch {
+        showToast("切换群聊失败");
+      } finally {
+        state.switching = false;
+      }
+    }
+
+    function setPill(id, text, level) {
+      const el = $(id);
+      el.textContent = text;
+      el.className = "pill " + (level === "ok" ? "pill-ok" : level === "err" ? "pill-err" : "pill-warn");
+    }
+
+    function renderGroupControls(chats, activeGroup) {
+      const list = chats && chats.length ? chats.slice(0, 10) : (activeGroup ? [activeGroup] : []);
+      state.chatList = list;
+      $("activeGroupHint").textContent = activeGroup || "未打开群";
+
+      $("groupPills").innerHTML = list.length
+        ? list.map(name => `<button type="button" class="group-pill ${name === activeGroup ? "active" : ""}" data-switch="${escapeHtml(name)}">${escapeHtml(name)}</button>`).join("")
+        : `<span class="sec-sub">未检测到左侧会话列表</span>`;
+
+      $("groupPills").querySelectorAll("button[data-switch]").forEach(btn => {
+        btn.addEventListener("click", () => switchWeComGroup(btn.dataset.switch));
+      });
+
+      $("chatDatalist").innerHTML = list.map(n => `<option value="${escapeHtml(n)}"></option>`).join("");
+
+      const sel = $("chatSwitchSelect");
+      const currentOptions = Array.from(sel.options).map(o => o.value).join("|");
+      const nextOptions = list.join("|");
+      if (currentOptions !== nextOptions) {
+        sel.innerHTML = list.map(n => `<option value="${escapeHtml(n)}">${escapeHtml(n)}</option>`).join("");
+      }
+      if (activeGroup && list.includes(activeGroup)) {
+        sel.value = activeGroup;
+      }
+    }
+
+    function renderState(data) {
+      state.connected = true;
+      state.baseDir = data.baseDir || "";
+      const doc = data.doctor || {};
+      const st = data.status || {};
+      const running = Boolean(st.running);
+      const activeGroup = doc.activeGroup || "";
+
+      if (activeGroup && activeGroup !== state.activeGroup) {
+        state.activeGroup = activeGroup;
+        if (document.activeElement !== $("fGroup")) {
+          $("fGroup").value = activeGroup;
+        }
+        renderExampleContent(false);
+        updatePreview();
+      }
+
+      $("topDot").className = "dot " + (running ? "live" : (doc.ready ? "" : "warn"));
+      $("topStatus").textContent = running ? `监听中 · ${st.group}` : (doc.ready ? "待机" : "待授权");
+
+      // Top Watch List (supports multiple groups & 1-on-1 DMs!)
+      const watchedGroups = (st.groups && st.groups.length) ? st.groups : (st.group ? [st.group] : []);
+      $("watchCountLabel").textContent = running ? `监听 ${watchedGroups.length} 个会话` : "当前无运行中的监听";
+      const wl = $("watchList");
+      if (running) {
+        const mentions = (st.mentions && st.mentions.length) ? st.mentions.join(" / ") : "默认 @自己 / 名字（私聊自动回）";
+        wl.innerHTML = watchedGroups.map((gName, idx) => `
+          <div class="watch-row">
+            <div class="watch-main">
+              <span class="dot live"></span>
+              <div style="min-width:0;">
+                <div class="watch-name">${escapeHtml(gName)}</div>
+                <div class="watch-meta">${idx === 0 ? `触发：${escapeHtml(mentions)} · PID ${st.pid} · ${formatDuration(st.startedAt)}` : "多会话后台联动监听中（自动检测左侧新消息）"}</div>
+              </div>
+            </div>
+            <div style="display:flex; gap:6px; flex-shrink:0;">
+              ${activeGroup !== gName ? `<button class="btn" type="button" data-jump="${escapeHtml(gName)}">切到此会话</button>` : ""}
+              ${idx === 0 ? `<button class="btn btn-danger" type="button" id="btnStopWatch">停止全部</button>` : ""}
+            </div>
+          </div>
+        `).join("");
+        const stopBtn = $("btnStopWatch");
+        if (stopBtn) stopBtn.addEventListener("click", stopWatcher);
+        wl.querySelectorAll("button[data-jump]").forEach(b => b.addEventListener("click", () => switchWeComGroup(b.dataset.jump)));
+      } else {
+        wl.innerHTML = `
+          <div class="watch-empty">
+            <span>暂无后台监听进程 · 选好下方群聊，复制一条指令发给 Agent 即可后台启动</span>
+            <button class="btn btn-dark" type="button" id="btnEmptyCopy"><span class="btn-label">复制指令</span></button>
+          </div>
+        `;
+        $("btnEmptyCopy").addEventListener("click", (e) => copyText(buildPrompt(), e.currentTarget));
+      }
+
+      renderGroupControls(doc.chatList || [], activeGroup);
+
+      // Permission alerts
+      const fixes = doc.fixSteps || [];
+      const alertEl = $("alertStrip");
+      if (fixes.length > 0) {
+        alertEl.innerHTML = fixes.map(s => escapeHtml(s)).join("<br/>");
+        alertEl.classList.add("show");
+      } else {
+        alertEl.classList.remove("show");
+      }
+      $("openSettingsWrap").style.display = (data.platform === "Darwin" && doc.accessibilityTrusted === false) ? "block" : "none";
+
+      // Diagnostics & Live Chat
+      const permOk = doc.accessibilityTrusted !== undefined ? doc.accessibilityTrusted : (!doc.uacMismatch && doc.ready);
+      setPill("chkPerm", permOk ? "已授权" : "未授权", permOk ? "ok" : "err");
+      setPill("chkWecom", doc.wecomRunning && doc.mainWindowFound ? "已连接" : "未打开", doc.wecomRunning && doc.mainWindowFound ? "ok" : "warn");
+      setPill("chkInput", doc.inputWritable ? "正常" : "不可写", doc.inputWritable ? "ok" : "warn");
+
+      const msgs = data.messages || [];
+      $("chatHeaderName").textContent = activeGroup || "未选择";
+      setPill("livePill", doc.ready ? `${activeGroup || "就绪"} · ${msgs.length} 条` : "需授权", doc.ready ? "ok" : "warn");
+      $("liveSummary").textContent = doc.ready
+        ? `${doc.geometryUnstable ? "归属不稳定" : "权限正常"} · 「${activeGroup}」最近 ${msgs.length} 条消息${doc.unknownCount ? "，归属未知 " + doc.unknownCount + " 条" : ""}`
+        : "存在待处理权限项，展开查看";
+
+      const feed = $("chatFeed");
+      if (msgs.length === 0) {
+        feed.innerHTML = `<div style="text-align:center; color:var(--ink-3); font-size:12px; padding:18px 0;">暂无可读消息</div>`;
+      } else {
+        const atBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 42;
+        feed.innerHTML = msgs.map(m => `
+          <div class="msg ${m.isMe ? "me" : "other"}">
+            <div class="msg-who">${escapeHtml(m.direction === "unknown" ? "归属未知" : m.isMe ? "我 / Agent" : (m.sender || "成员"))}</div>
+            <div class="msg-bubble">${escapeHtml(m.text)}</div>
+          </div>
+        `).join("");
+        if (atBottom) feed.scrollTop = feed.scrollHeight;
+      }
+    }
+
+    function renderOffline() {
+      state.connected = false;
+      $("topDot").className = "dot warn";
+      $("topStatus").textContent = "静态预览";
+      $("watchCountLabel").textContent = "离线静态模式";
+      $("watchList").innerHTML = `<div class="watch-empty"><span>通过 run.sh / run.bat console 启动本地服务后，可实时查看监听列表并后台切换群聊</span></div>`;
+      renderGroupControls(["今日打卡", "研发群"], state.activeGroup);
+      setPill("livePill", "静态模式", "warn");
+    }
+
+    async function poll() {
+      if (location.protocol === "file:") { renderOffline(); return; }
+      try {
+        const res = await fetch("/api/state", { cache: "no-store" });
+        if (!res.ok) throw new Error();
+        renderState(await res.json());
+      } catch {
+        renderOffline();
+      }
+    }
+
+    async function runDoctor(openSettings = false) {
+      if (!state.connected) { showToast("静态模式无法调用本机体检"); return; }
+      try {
+        await fetch("/api/doctor", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ openSettings })
+        });
+        await poll();
+        showToast("状态已刷新");
+      } catch { showToast("刷新失败"); }
+    }
+
+    async function stopWatcher() {
+      if (!state.connected) return;
+      try {
+        const res = await fetch("/api/stop", { method: "POST" });
+        const data = await res.json();
+        showToast(data.stopped ? `已停止监听 (PID ${data.pid})` : "无运行中的监听");
+        await poll();
+      } catch { showToast("停止失败"); }
+    }
+
+    async function quickSend() {
+      const text = $("quickInput").value.trim();
+      if (!text || !state.connected) return;
+      $("btnQuickSend").disabled = true;
+      try {
+        const res = await fetch("/api/send", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ group: state.activeGroup, text })
+        });
+        const data = await res.json();
+        if (data.ok) {
+          $("quickInput").value = "";
+          showToast(`已后台静默发往「${state.activeGroup}」`);
+          await poll();
+        } else {
+          showToast(data.error || "发送失败");
+        }
+      } finally {
+        $("btnQuickSend").disabled = false;
+      }
+    }
+
+    // Bindings
+    document.querySelectorAll("[data-toggle]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const card = $(btn.dataset.toggle);
+        card.dataset.open = card.dataset.open === "true" ? "false" : "true";
+      });
+    });
+
+    $("segWrap").addEventListener("click", (e) => {
+      const btn = e.target.closest(".seg-btn");
+      if (!btn) return;
+      state.builderTab = btn.dataset.tab;
+      $("segWrap").dataset.active = state.builderTab;
+      $("segWrap").querySelectorAll(".seg-btn").forEach(b => b.classList.toggle("active", b === btn));
+      document.querySelectorAll(".api-only").forEach(el => el.style.display = state.builderTab === "api" ? "flex" : "none");
+      document.querySelectorAll(".chat-only").forEach(el => el.style.display = state.builderTab === "chat" ? "flex" : "none");
+      updatePreview();
+    });
+
+    ["fGroup", "fTrigger", "fParam", "fApi", "fReturn", "fTone", "fExtra"].forEach(id => {
+      $(id).addEventListener("input", updatePreview);
+    });
+
+    $("btnSwitchInputGroup").addEventListener("click", () => switchWeComGroup($("fGroup").value));
+    $("fGroup").addEventListener("keydown", (e) => { if (e.key === "Enter") switchWeComGroup($("fGroup").value); });
+    $("chatSwitchSelect").addEventListener("change", (e) => switchWeComGroup(e.target.value));
+
+    $("btnCopyExample").addEventListener("click", (e) => {
+      const ex = EXAMPLES[state.exampleIdx];
+      copyText(ex.prompt(state.activeGroup || "今日打卡"), e.currentTarget);
+    });
+    $("btnCopyBuilt").addEventListener("click", (e) => copyText(buildPrompt(), e.currentTarget));
+    $("btnRefresh").addEventListener("click", () => runDoctor(false));
+    $("btnOpenSettings").addEventListener("click", () => runDoctor(true));
+    $("btnQuickSend").addEventListener("click", quickSend);
+    $("quickInput").addEventListener("keydown", (e) => { if (e.key === "Enter") quickSend(); });
+    window.addEventListener("resize", positionExampleThumb);
+
+    initExampleTabs();
+    updatePreview();
+    poll();
+    setInterval(poll, 3000);
+  </script>
+</body>
+</html>
