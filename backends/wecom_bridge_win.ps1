@@ -100,17 +100,31 @@ function Stop-ExistingWatcher([string]$pidFile) {
     return [ordered]@{ ok = $true; stopped = $true; pid = $oldPid; message = "Stopped watcher process $oldPid (group: $($info.group))." }
 }
 
-function Register-WatcherPid([string]$pidFile, $groups, $mentions) {
-    $null = Stop-ExistingWatcher $pidFile
+function Get-RuntimeRulesFile {
+    $baseDir = Split-Path -Parent (Split-Path -Parent $PSCommandPath)
+    return (Join-Path $baseDir ".wecom_runtime_rules.json")
+}
+
+function Write-WatcherPid([string]$pidFile, $groups, $mentions, [string]$selfName, [string]$triggerMode, [bool]$dmRequireMentions, [string]$startedAt) {
     $gArr = [object[]]@($groups)
     $info = [ordered]@{
         pid = $PID
         group = if ($gArr.Count -gt 0) { [string]$gArr[0] } else { "" }
         groups = $gArr
         mentions = [object[]]@($mentions)
-        startedAt = (Get-Date).ToString("o")
+        selfName = $selfName
+        triggerMode = $triggerMode
+        dmRequireMentions = $dmRequireMentions
+        startedAt = $startedAt
     }
     ($info | ConvertTo-Json -Depth 4) | Set-Content -LiteralPath $pidFile -Encoding UTF8
+}
+
+function Register-WatcherPid([string]$pidFile, $groups, $mentions, [string]$selfName, [string]$triggerMode, [bool]$dmRequireMentions) {
+    $null = Stop-ExistingWatcher $pidFile
+    $startedAt = (Get-Date).ToString("o")
+    Write-WatcherPid $pidFile $groups $mentions $selfName $triggerMode $dmRequireMentions $startedAt
+    return $startedAt
 }
 
 function Clear-OwnPidFile([string]$pidFile) {
@@ -356,17 +370,62 @@ function Invoke-SwitchGroup([System.Diagnostics.Process]$proc, [string]$targetGr
     if (-not $chosen) {
         return [ordered]@{ ok = $false; activeGroup = (Find-ChatElements $win).headerText; matchedRow = $null; error = "在左侧会话列表中未找到「$targetGroup」" }
     }
+    $matchedName = ([string]$chosen.Current.Name).Trim()
+    function Wait-Switched([int]$maxMs) {
+        $steps = [Math]::Max(1, [int]($maxMs / 60))
+        for ($s = 0; $s -lt $steps; $s++) {
+            Start-Sleep -Milliseconds 60
+            $e = Find-ChatElements $win
+            if ($e.found -and $e.headerText -and ($e.headerText -eq $matchedName -or $e.headerText -eq $targetGroup -or $e.headerText.ToLowerInvariant().Contains($targetGroup.ToLowerInvariant()))) {
+                return $e.headerText
+            }
+        }
+        return $null
+    }
+
     try {
+        # Ensure visible via ScrollItemPattern if available
+        $scrollP = $null
+        if ($chosen.TryGetCurrentPattern([System.Windows.Automation.ScrollItemPattern]::Pattern, [ref]$scrollP)) {
+            try { $scrollP.ScrollIntoView() } catch {}
+        }
+
+        # Tier 1: silent SelectionItemPattern.Select()
         $sp = $null
         if ($chosen.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$sp)) {
-            $sp.Select()
-        } else {
-            $r = $chosen.Current.BoundingRectangle
+            try { $sp.Select() } catch {}
+            $okHdr = Wait-Switched 360
+            if ($okHdr) { return [ordered]@{ ok = $true; activeGroup = $okHdr; matchedRow = $matchedName; error = $null } }
+        }
+
+        # Tier 2: silent InvokePattern.Invoke()
+        $ip = $null
+        if ($chosen.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$ip)) {
+            try { $ip.Invoke() } catch {}
+            $okHdr = Wait-Switched 300
+            if ($okHdr) { return [ordered]@{ ok = $true; activeGroup = $okHdr; matchedRow = $matchedName; error = $null } }
+        }
+
+        # Tier 3: brief foreground click fallback + restore previous window
+        $prevHwnd = [Win32Helper]::GetForegroundWindow()
+        $hwnd = [IntPtr]$win.Current.NativeWindowHandle
+        if ([Win32Helper]::IsIconic($hwnd)) { [Win32Helper]::ShowWindow($hwnd, 9) | Out-Null }
+        [Win32Helper]::SetForegroundWindow($hwnd) | Out-Null
+        Start-Sleep -Milliseconds 140
+        $r = $chosen.Current.BoundingRectangle
+        if (-not [double]::IsInfinity($r.Width) -and $r.Width -gt 10 -and $r.Height -gt 10) {
             [Win32Helper]::LeftClick([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2))
         }
-        Start-Sleep -Milliseconds 220
+        $okHdr = Wait-Switched 420
+        if ($prevHwnd -ne [IntPtr]::Zero -and $prevHwnd -ne $hwnd) {
+            Start-Sleep -Milliseconds 60
+            [Win32Helper]::SetForegroundWindow($prevHwnd) | Out-Null
+        }
+        if ($okHdr) {
+            return [ordered]@{ ok = $true; activeGroup = $okHdr; matchedRow = $matchedName; error = $null }
+        }
         $els = Find-ChatElements $win
-        return [ordered]@{ ok = $true; activeGroup = $els.headerText; matchedRow = ([string]$chosen.Current.Name).Trim(); error = $null }
+        return [ordered]@{ ok = $false; activeGroup = $els.headerText; matchedRow = $matchedName; error = "已定位到「$matchedName」但未能切换右侧聊天窗口" }
     } catch {
         return [ordered]@{ ok = $false; activeGroup = $null; matchedRow = $null; error = $_.Exception.Message }
     }
@@ -592,7 +651,11 @@ function Get-SidebarSignatures([System.Windows.Automation.AutomationElement]$win
         try {
             $tCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Text)
             $ts = $it.FindAll([System.Windows.Automation.TreeScope]::Descendants, $tCond)
-            for ($j = 0; $j -lt $ts.Count; $j++) { $descTexts += ([string]$ts.Item($j).Current.Name).Trim() }
+            for ($j = 0; $j -lt $ts.Count; $j++) {
+                $tVal = ([string]$ts.Item($j).Current.Name).Trim()
+                if ($tVal -eq "刚刚" -or $tVal -like "*分钟前*" -or $tVal -like "*秒前*") { continue }
+                $descTexts += $tVal
+            }
         } catch {}
         $map[$nm] = ($descTexts -join "||")
     }
@@ -603,13 +666,17 @@ function Invoke-Watch($targetGroups) {
     $mentionsRaw = Get-ArgValue "--mentions" ""
     $mentions = @($mentionsRaw -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_.Length -gt 0 })
     $selfName = Get-ArgValue "--self-name" ""
-    $selfPattern = '[@＠]' + [regex]::Escape($selfName) + '(?=$|[\s\p{P}\u200B])' 
+    $selfPattern = if ($selfName) { '[@＠]' + [regex]::Escape($selfName) + '(?=$|[\s\p{P}\u200B])' } else { "" }
     $stateFile = Get-ArgValue "--state-file" ""
     $pollMs = [int](Get-ArgValue "--poll-ms" "400")
     $dmRequireMentions = $ScriptArgs -contains "--dm-require-mentions"
+    $triggerMode = Get-ArgValue "--trigger-mode" (if ($dmRequireMentions) { "keywords" } else { "default" })
     $pidFile = Get-DefaultPidFile
+    $rulesFile = Get-RuntimeRulesFile
 
-    Register-WatcherPid $pidFile $targetGroups $mentions
+    $startedAt = Register-WatcherPid $pidFile $targetGroups $mentions $selfName $triggerMode $dmRequireMentions
+    ([ordered]@{ triggerMode = $triggerMode; mentions = [object[]]@($mentions); selfName = $selfName; dmRequireMentions = $dmRequireMentions; updatedAt = $startedAt } | ConvertTo-Json -Depth 4) | Set-Content -LiteralPath $rulesFile -Encoding UTF8
+    $lastRulesWrite = if (Test-Path -LiteralPath $rulesFile) { (Get-Item -LiteralPath $rulesFile).LastWriteTimeUtc } else { [DateTime]::MinValue }
 
     $knownCounts = @{}
     $seededChats = @{}
@@ -706,10 +773,21 @@ function Invoke-Watch($targetGroups) {
             $txt = ([string]$m.text).Trim()
             if (-not $txt) { continue }
             $lower = $txt.ToLowerInvariant()
-            $matched = ($isDM -and ((-not $dmRequireMentions) -or ($mentions.Count -eq 0))) -or ((-not $isDM) -and ($txt.Contains("库库") -or ($selfName -and ($txt -match $selfPattern))))
-            if (-not $matched) {
-                foreach ($kw in $mentions) {
-                    if ($lower.Contains($kw.ToLowerInvariant())) { $matched = $true; break }
+            if ($triggerMode -eq "all") {
+                $matched = $true
+            } elseif ($triggerMode -eq "keywords") {
+                $matched = $txt.Contains("库库")
+                if (-not $matched) {
+                    foreach ($kw in $mentions) {
+                        if ($lower.Contains($kw.ToLowerInvariant())) { $matched = $true; break }
+                    }
+                }
+            } else {
+                $matched = ($isDM -and ((-not $dmRequireMentions) -or ($mentions.Count -eq 0))) -or ((-not $isDM) -and ($txt.Contains("库库") -or ($selfName -and ($txt -match $selfPattern))))
+                if (-not $matched) {
+                    foreach ($kw in $mentions) {
+                        if ($lower.Contains($kw.ToLowerInvariant())) { $matched = $true; break }
+                    }
                 }
             }
             if ($matched) { $triggered += $m }
@@ -726,6 +804,21 @@ function Invoke-Watch($targetGroups) {
     try {
         while ($true) {
             Start-Sleep -Milliseconds $pollMs
+            if (Test-Path -LiteralPath $rulesFile) {
+                $curWrite = (Get-Item -LiteralPath $rulesFile).LastWriteTimeUtc
+                if ($curWrite -ne $lastRulesWrite) {
+                    $lastRulesWrite = $curWrite
+                    try {
+                        $rr = Get-Content -LiteralPath $rulesFile -Raw -Encoding UTF8 | ConvertFrom-Json
+                        if ($rr.triggerMode) { $triggerMode = [string]$rr.triggerMode }
+                        $mentions = @($rr.mentions | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_.Length -gt 0 })
+                        $selfName = if ($null -ne $rr.selfName) { ([string]$rr.selfName).Trim() } else { "" }
+                        $dmRequireMentions = [bool]$rr.dmRequireMentions
+                        $selfPattern = if ($selfName) { '[@＠]' + [regex]::Escape($selfName) + '(?=$|[\s\p{P}\u200B])' } else { "" }
+                        Write-WatcherPid $pidFile $targetGroups $mentions $selfName $triggerMode $dmRequireMentions $startedAt
+                    } catch {}
+                }
+            }
             $proc = Get-WeComProcess
             if (-not $proc) { continue }
             $win = Get-WeComMainWindow $proc
@@ -745,6 +838,8 @@ function Invoke-Watch($targetGroups) {
                 if (-not $knownSidebar.ContainsKey($name)) { $knownSidebar[$name] = $sb[$name]; continue }
                 if ($knownSidebar[$name] -ne $sb[$name]) {
                     $knownSidebar[$name] = $sb[$name]
+                    if ($els.found -and $els.inputBox -and ((Get-ElementText $els.inputBox).Trim().Length -gt 0)) { continue }
+                    $restoreChat = $curOpen
                     $sw = Invoke-SwitchGroup $proc $name
                     if ($sw.ok) {
                         $els2 = Find-ChatElements $win
@@ -752,6 +847,7 @@ function Invoke-Watch($targetGroups) {
                             $hit2 = Check-ActiveChat $els2 $true
                             if ($hit2) { Clear-OwnPidFile $pidFile; Write-JsonOut $hit2; exit 0 }
                         }
+                        if ($restoreChat -and $restoreChat -ne $name) { $null = Invoke-SwitchGroup $proc $restoreChat }
                     }
                 }
             }
@@ -774,11 +870,13 @@ if ($cmd -eq "status") {
         $gs = if ($info.groups) { [object[]]@($info.groups) } else { [object[]]@($info.group) }
         Write-JsonOut ([ordered]@{
             ok = $true; running = $true; pid = [int]$info.pid
-            group = $info.group; groups = $gs; mentions = [object[]]@($info.mentions); startedAt = $info.startedAt
+            group = $info.group; groups = $gs; mentions = [object[]]@($info.mentions)
+            selfName = $info.selfName; triggerMode = $info.triggerMode; dmRequireMentions = $info.dmRequireMentions
+            startedAt = $info.startedAt
         })
     } else {
         Remove-Item -LiteralPath $pf -Force -ErrorAction SilentlyContinue
-        Write-JsonOut ([ordered]@{ ok = $true; running = $false; pid = $null; group = $null; groups = @(); mentions = @(); startedAt = $null })
+        Write-JsonOut ([ordered]@{ ok = $true; running = $false; pid = $null; group = $null; groups = @(); mentions = @(); selfName = $null; triggerMode = $null; dmRequireMentions = $null; startedAt = $null })
     }
     exit 0
 }

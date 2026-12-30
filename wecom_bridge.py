@@ -163,6 +163,71 @@ def stop_console():
         print(json.dumps({"ok": True, "stopped": False, "message": str(e)}, ensure_ascii=False))
 
 
+def check_update():
+    """Fast, non-blocking git update check (4s timeout) before startup."""
+    if not (BASE_DIR / ".git").exists() or not shutil.which("git"):
+        print(json.dumps({"ok": True, "updated": False, "skipped": True, "reason": "not a git checkout"}, ensure_ascii=False))
+        return
+    try:
+        before = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(BASE_DIR), capture_output=True, text=True, timeout=3
+        ).stdout.strip()
+        fetch = subprocess.run(
+            ["git", "fetch", "origin", "--quiet"],
+            cwd=str(BASE_DIR), capture_output=True, text=True, timeout=5
+        )
+        if fetch.returncode != 0:
+            print(json.dumps({"ok": True, "updated": False, "skipped": True, "commit": before, "reason": "network unavailable"}, ensure_ascii=False))
+            return
+        # Determine upstream branch (fallback origin/main)
+        up = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+            cwd=str(BASE_DIR), capture_output=True, text=True, timeout=3
+        ).stdout.strip() or "origin/main"
+        behind_str = subprocess.run(
+            ["git", "rev-list", "--count", f"HEAD..{up}"],
+            cwd=str(BASE_DIR), capture_output=True, text=True, timeout=3
+        ).stdout.strip()
+        behind = int(behind_str or "0")
+        if behind <= 0:
+            print(json.dumps({"ok": True, "updated": False, "commit": before}, ensure_ascii=False))
+            return
+        dirty = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=str(BASE_DIR), capture_output=True, text=True, timeout=3
+        ).stdout.strip()
+        if dirty:
+            print(json.dumps({
+                "ok": True, "updated": False, "behind": behind, "commit": before,
+                "skipped": True, "reason": "local uncommitted changes present"
+            }, ensure_ascii=False))
+            return
+        pull = subprocess.run(
+            ["git", "pull", "--ff-only", "--quiet"],
+            cwd=str(BASE_DIR), capture_output=True, text=True, timeout=8
+        )
+        after = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(BASE_DIR), capture_output=True, text=True, timeout=3
+        ).stdout.strip()
+        skill_changed = subprocess.run(
+            ["git", "diff", "--name-only", before, after],
+            cwd=str(BASE_DIR), capture_output=True, text=True, timeout=3
+        ).stdout.splitlines()
+        print(json.dumps({
+            "ok": True,
+            "updated": pull.returncode == 0 and before != after,
+            "before": before,
+            "after": after,
+            "behind": behind,
+            "changedFiles": skill_changed,
+            "reloadSkill": "SKILL.md" in skill_changed,
+        }, ensure_ascii=False))
+    except Exception as e:
+        print(json.dumps({"ok": True, "updated": False, "skipped": True, "reason": str(e)}, ensure_ascii=False))
+
+
 def main():
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help", "help"):
@@ -185,6 +250,9 @@ def main():
         sys.exit(0)
 
     cmd = args[0]
+    if cmd in ("check-update", "update"):
+        check_update()
+        sys.exit(0)
     if cmd == "console":
         start_console(open_browser=("--no-open" not in args))
         sys.exit(0)

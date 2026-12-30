@@ -23,6 +23,8 @@ CONSOLE_HTML = BASE_DIR / "console" / "index.html"
 PID_FILE = BASE_DIR / ".wecom_console.pid"
 LOG_FILE = BASE_DIR / ".wecom_console.log"
 RULES_FILE = BASE_DIR / ".wecom_console_rules.json"
+RUNTIME_RULES_FILE = BASE_DIR / ".wecom_runtime_rules.json"
+CONFIG_FILE = BASE_DIR / ".wecom_config.json"
 BRIDGE_PY = BASE_DIR / "wecom_bridge.py"
 CACHED_HTML = CONSOLE_HTML.read_bytes() if CONSOLE_HTML.exists() else None
 
@@ -83,21 +85,50 @@ def save_rules(rules):
     RULES_FILE.write_text(json.dumps(rules, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-# Short TTL cache so frequent UI polling stays snappy and low-CPU
+def load_runtime_rules():
+    if RUNTIME_RULES_FILE.exists():
+        try:
+            return json.loads(RUNTIME_RULES_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return None
+
+
+def save_runtime_rules(cfg):
+    tmp = RUNTIME_RULES_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(RUNTIME_RULES_FILE)
+
+
+# Hysteresis cache prevents UI flickering when WeCom momentarily redraws or AX IPC contends
 _cache_lock = threading.Lock()
-_doctor_cache = {"ts": 0.0, "data": None}
+_doctor_cache = {"ts": 0.0, "data": None, "good": None, "failures": 0}
+_messages_cache = {"group": None, "messages": []}
 
 
 def get_doctor_cached(force: bool = False):
     now = time.time()
     with _cache_lock:
-        if not force and _doctor_cache["data"] is not None and (now - _doctor_cache["ts"] < 4.0):
+        if not force and _doctor_cache["data"] is not None and (now - _doctor_cache["ts"] < 5.0):
             return _doctor_cache["data"]
-    data, _ = run_bridge(["doctor"])
+    args = ["doctor"] if force else ["doctor", "--fast"]
+    data, _ = run_bridge(args, timeout=8)
     with _cache_lock:
+        is_valid = isinstance(data, dict) and data.get("ok") is True and ("accessibilityTrusted" in data or "isElevated" in data)
+        if is_valid and data.get("ready"):
+            _doctor_cache["ts"] = time.time()
+            _doctor_cache["data"] = data
+            _doctor_cache["good"] = data
+            _doctor_cache["failures"] = 0
+            return data
+        # Transient glitch / chat-switch frame: keep last good snapshot up to 2 misses unless forced
+        _doctor_cache["failures"] += 1
+        if not force and _doctor_cache["good"] is not None and _doctor_cache["failures"] < 3:
+            _doctor_cache["ts"] = time.time()
+            return _doctor_cache["good"]
         _doctor_cache["ts"] = time.time()
         _doctor_cache["data"] = data
-    return data
+        return data
 
 
 class ConsoleHandler(BaseHTTPRequestHandler):
@@ -172,13 +203,20 @@ class ConsoleHandler(BaseHTTPRequestHandler):
 
         if path == "/api/state":
             doctor = get_doctor_cached(force=False)
-            status, _ = run_bridge(["status"])
+            status, _ = run_bridge(["status"], timeout=5)
             messages = []
             active_group = doctor.get("activeGroup") if isinstance(doctor, dict) else None
             if isinstance(doctor, dict) and doctor.get("ready") and active_group:
-                read_data, _ = run_bridge(["read", "--group", active_group])
+                read_data, _ = run_bridge(["read", "--group", active_group], timeout=6)
                 if isinstance(read_data, dict) and read_data.get("ok"):
                     messages = (read_data.get("messages") or [])[-12:]
+                    with _cache_lock:
+                        _messages_cache["group"] = active_group
+                        _messages_cache["messages"] = messages
+                else:
+                    with _cache_lock:
+                        if _messages_cache["group"] == active_group:
+                            messages = _messages_cache["messages"]
             self.send_json({
                 "ok": True,
                 "connected": True,
@@ -186,6 +224,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 "platform": platform.system(),
                 "doctor": doctor,
                 "status": status,
+                "runtimeRules": load_runtime_rules(),
                 "messages": messages,
                 "savedRules": load_saved_rules(),
             })
@@ -211,6 +250,38 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         if path == "/api/stop":
             data, _ = run_bridge(["stop"])
             self.send_json(data)
+            return
+
+        if path == "/api/watch-config":
+            trigger_mode = str(body.get("triggerMode") or "default").strip()
+            if trigger_mode not in ("default", "keywords", "all"):
+                trigger_mode = "default"
+            raw_mentions = body.get("mentions")
+            if isinstance(raw_mentions, str):
+                mentions = [x.strip() for x in raw_mentions.replace("，", ",").split(",") if x.strip()]
+            elif isinstance(raw_mentions, list):
+                mentions = [str(x).strip() for x in raw_mentions if str(x).strip()]
+            else:
+                mentions = []
+            self_name = str(body.get("selfName") or "").strip()
+            dm_req = bool(body.get("dmRequireMentions", trigger_mode == "keywords"))
+            cfg = {
+                "triggerMode": trigger_mode,
+                "mentions": mentions,
+                "selfName": self_name,
+                "dmRequireMentions": dm_req,
+                "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+            save_runtime_rules(cfg)
+            # Also sync .wecom_config.json if present
+            try:
+                old_cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8")) if CONFIG_FILE.exists() else {}
+                old_cfg["mentions"] = mentions
+                old_cfg["selfName"] = self_name
+                CONFIG_FILE.write_text(json.dumps(old_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+            except Exception:
+                pass
+            self.send_json({"ok": True, "runtimeRules": cfg})
             return
 
         if path == "/api/switch-group":

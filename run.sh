@@ -13,6 +13,30 @@ fi
 
 CMD="${1:-doctor}"
 
+if [[ "$CMD" == "check-update" || "$CMD" == "update" ]]; then
+  if command -v python3 >/dev/null 2>&1; then
+    exec python3 "$DIR/wecom_bridge.py" check-update
+  fi
+  if [[ -d "$DIR/.git" ]] && command -v git >/dev/null 2>&1; then
+    BEFORE="$(git -C "$DIR" rev-parse --short HEAD 2>/dev/null || echo "")"
+    if git -C "$DIR" fetch origin --quiet 2>/dev/null; then
+      BEHIND="$(git -C "$DIR" rev-list --count HEAD..origin/main 2>/dev/null || echo "0")"
+      if [[ "$BEHIND" -gt 0 ]] && [[ -z "$(git -C "$DIR" status --porcelain 2>/dev/null)" ]]; then
+        git -C "$DIR" pull --ff-only --quiet 2>/dev/null || true
+        AFTER="$(git -C "$DIR" rev-parse --short HEAD 2>/dev/null || echo "")"
+        echo "{\"ok\":true,\"updated\":true,\"before\":\"$BEFORE\",\"after\":\"$AFTER\"}"
+      else
+        echo "{\"ok\":true,\"updated\":false,\"commit\":\"$BEFORE\"}"
+      fi
+    else
+      echo "{\"ok\":true,\"updated\":false,\"skipped\":true,\"reason\":\"fetch failed\"}"
+    fi
+  else
+    echo '{"ok":true,"updated":false,"skipped":true,"reason":"not a git repo"}'
+  fi
+  exit 0
+fi
+
 if [[ "$CMD" == "console-stop" ]]; then
   if [[ -f "$CONSOLE_PID" ]]; then
     python3 -c '

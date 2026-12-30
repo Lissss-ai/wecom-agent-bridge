@@ -57,6 +57,9 @@ struct PidInfo: Codable {
     let group: String
     let groups: [String]
     let mentions: [String]
+    let selfName: String?
+    let triggerMode: String?
+    let dmRequireMentions: Bool?
     let startedAt: String
 }
 
@@ -67,7 +70,18 @@ struct StatusResult: Codable {
     let group: String?
     let groups: [String]
     let mentions: [String]
+    let selfName: String?
+    let triggerMode: String?
+    let dmRequireMentions: Bool?
     let startedAt: String?
+}
+
+struct RuntimeRules: Codable {
+    var triggerMode: String      // "default" | "keywords" | "all"
+    var mentions: [String]
+    var selfName: String
+    var dmRequireMentions: Bool
+    var updatedAt: String?
 }
 
 struct StopResult: Codable {
@@ -190,19 +204,48 @@ func stopExistingWatcher(pidFile: String) -> StopResult {
 
 var gActivePidFile: String? = nil
 
-func registerWatcherPid(pidFile: String, groups: [String], mentions: [String]) {
-    _ = stopExistingWatcher(pidFile: pidFile)
-    let fmt = ISO8601DateFormatter()
+func defaultRuntimeRulesFile() -> String {
+    let exeURL = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+    let baseDir = exeURL.deletingLastPathComponent().deletingLastPathComponent()
+    return baseDir.appendingPathComponent(".wecom_runtime_rules.json").path
+}
+
+func loadRuntimeRules(from path: String) -> RuntimeRules? {
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return nil }
+    return try? JSONDecoder().decode(RuntimeRules.self, from: data)
+}
+
+func saveRuntimeRules(_ rules: RuntimeRules, to path: String) {
+    if let data = try? JSONEncoder().encode(rules) {
+        try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
+    }
+}
+
+func fileMTime(_ path: String) -> Date? {
+    guard let attrs = try? FileManager.default.attributesOfItem(atPath: path) else { return nil }
+    return attrs[.modificationDate] as? Date
+}
+
+func writeWatcherPid(pidFile: String, groups: [String], mentions: [String], selfName: String, triggerMode: String, dmRequireMentions: Bool, startedAt: String) {
     let info = PidInfo(
         pid: ProcessInfo.processInfo.processIdentifier,
         group: groups.first ?? "",
         groups: groups,
         mentions: mentions,
-        startedAt: fmt.string(from: Date())
+        selfName: selfName,
+        triggerMode: triggerMode,
+        dmRequireMentions: dmRequireMentions,
+        startedAt: startedAt
     )
     if let data = try? JSONEncoder().encode(info) {
-        try? data.write(to: URL(fileURLWithPath: pidFile))
+        try? data.write(to: URL(fileURLWithPath: pidFile), options: .atomic)
     }
+}
+
+func registerWatcherPid(pidFile: String, groups: [String], mentions: [String], selfName: String, triggerMode: String, dmRequireMentions: Bool) -> String {
+    _ = stopExistingWatcher(pidFile: pidFile)
+    let startedAt = ISO8601DateFormatter().string(from: Date())
+    writeWatcherPid(pidFile: pidFile, groups: groups, mentions: mentions, selfName: selfName, triggerMode: triggerMode, dmRequireMentions: dmRequireMentions, startedAt: startedAt)
     gActivePidFile = pidFile
     signal(SIGTERM) { _ in
         if let f = gActivePidFile { try? FileManager.default.removeItem(atPath: f) }
@@ -212,6 +255,7 @@ func registerWatcherPid(pidFile: String, groups: [String], mentions: [String]) {
         if let f = gActivePidFile { try? FileManager.default.removeItem(atPath: f) }
         exit(0)
     }
+    return startedAt
 }
 
 func clearWatcherPidIfOwned() {
@@ -506,13 +550,19 @@ func findLeftChatTable(_ win: AXUIElement) -> AXUIElement? {
     return tables.min { $0.x < $1.x }?.el
 }
 
+func normalizeSidebarTime(_ t: String) -> String {
+    // Ignore relative ticking labels ("刚刚", "1分钟前", "48分钟前") so they never cause phantom chat switches!
+    if t == "刚刚" || t.contains("分钟前") || t.contains("秒前") { return "" }
+    return t
+}
+
 struct SidebarChatEntry {
     let name: String
     let preview: String
     let time: String
     let row: AXUIElement
 
-    var sig: String { "\(preview)||\(time)" }
+    var sig: String { "\(preview)||\(normalizeSidebarTime(time))" }
 }
 
 func extractSidebarEntries(_ win: AXUIElement) -> [SidebarChatEntry] {
@@ -574,13 +624,59 @@ func switchGroup(pid: pid_t, targetGroup: String) -> SwitchResult {
         return SwitchResult(ok: false, activeGroup: findChatElements(win)?.headerText, matchedRow: nil, error: "在左侧会话列表中未找到「\(query)」（请先在企业微信里滑出或搜索该群）")
     }
 
-    let err = AXUIElementSetAttributeValue(chosen.0, kAXSelectedAttribute as CFString, kCFBooleanTrue)
-    if err != .success {
-        return SwitchResult(ok: false, activeGroup: findChatElements(win)?.headerText, matchedRow: chosen.1, error: "Failed to select chat row (AXError \(err.rawValue))")
+    func waitSwitched(_ maxMs: Int) -> String? {
+        let steps = max(1, maxMs / 50)
+        for _ in 0..<steps {
+            usleep(50_000)
+            if let cur = findChatElements(win)?.headerText, !cur.isEmpty,
+               (cur == chosen.1 || cur == query || cur.lowercased().contains(query.lowercased())) {
+                return cur
+            }
+        }
+        return nil
     }
-    usleep(220_000)
-    let active = findChatElements(win)?.headerText ?? chosen.1
-    return SwitchResult(ok: true, activeGroup: active, matchedRow: chosen.1, error: nil)
+
+    // Ensure row is scrolled into view before selecting
+    AXUIElementPerformAction(chosen.0, "AXScrollToVisible" as CFString)
+
+    // Tier 1: silent background AXSelected
+    _ = AXUIElementSetAttributeValue(chosen.0, kAXSelectedAttribute as CFString, kCFBooleanTrue)
+    if let matched = waitSwitched(400) {
+        return SwitchResult(ok: true, activeGroup: matched, matchedRow: chosen.1, error: nil)
+    }
+
+    // Tier 2: silent background AXPress on row and cell
+    AXUIElementPerformAction(chosen.0, kAXPressAction as CFString)
+    if let cell = axChildren(chosen.0).first {
+        AXUIElementPerformAction(cell, kAXPressAction as CFString)
+    }
+    if let matched = waitSwitched(350) {
+        return SwitchResult(ok: true, activeGroup: matched, matchedRow: chosen.1, error: nil)
+    }
+
+    // Tier 3: brief foreground click fallback (for macOS/WeCom builds where background AXSelected doesn't open the pane)
+    if let app = NSRunningApplication(processIdentifier: pid),
+       let p = axPos(chosen.0), let s = axSize(chosen.0), s.width > 10 && s.height > 10 {
+        let prevApp = NSWorkspace.shared.frontmostApplication
+        app.activate()
+        usleep(180_000)
+        let clickPt = CGPoint(x: p.x + s.width / 2, y: p.y + s.height / 2)
+        let src = CGEventSource(stateID: .hidSystemState)
+        CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: clickPt, mouseButton: .left)?.post(tap: .cghidEventTap)
+        usleep(30_000)
+        CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: clickPt, mouseButton: .left)?.post(tap: .cghidEventTap)
+        let matched = waitSwitched(450)
+        if let pa = prevApp, pa.processIdentifier != pid {
+            usleep(60_000)
+            pa.activate()
+        }
+        if let m = matched {
+            return SwitchResult(ok: true, activeGroup: m, matchedRow: chosen.1, error: nil)
+        }
+    }
+
+    let active = findChatElements(win)?.headerText ?? ""
+    return SwitchResult(ok: false, activeGroup: active, matchedRow: chosen.1, error: "已定位到「\(chosen.1)」但未能切换右侧聊天窗口（当前仍为「\(active)」）")
 }
 
 func extractGroupMembers(from memberTable: AXUIElement?) -> [String] {
@@ -1011,17 +1107,20 @@ func runDoctor() -> Never {
             if let els = findChatElements(mw) {
                 chatFound = true
                 activeGroup = els.headerText.isEmpty ? nil : els.headerText
+                let fastMode = hasFlag("--fast")
                 var msgs = parseMessages(from: els.messageTable, chatName: els.headerText, dm: els.memberTable == nil)
-                for _ in 1..<5 {
-                    usleep(60_000)
-                    let next = parseMessages(from: els.messageTable, chatName: els.headerText, dm: els.memberTable == nil)
-                    if unstable(msgs, next) { geometryUnstable = true }
-                    msgs = next
+                if !fastMode {
+                    for _ in 1..<5 {
+                        usleep(60_000)
+                        let next = parseMessages(from: els.messageTable, chatName: els.headerText, dm: els.memberTable == nil)
+                        if unstable(msgs, next) { geometryUnstable = true }
+                        msgs = next
+                    }
                 }
                 directChat = els.memberTable == nil
                 msgCount = msgs.count
                 unknownCount = msgs.filter { $0.isMe == nil }.count
-                if geometryUnstable || unknownCount > 0 {
+                if !fastMode && (geometryUnstable || unknownCount > 0) {
                     issues.append("部分消息归属未知或不稳定，监听会跳过无法确认的消息。")
                     fixSteps.append("停留在聊天底部重新运行 doctor，确认 read 中对方消息为 incoming。")
                 }
@@ -1079,15 +1178,30 @@ func groupWake(_ text: String, _ name: String) -> Bool {
 
 func runWatch(pid: pid_t, targetGroups: [String]) -> Never {
     let mentionsRaw = argValue("--mentions") ?? ""
-    let mentions = mentionsRaw.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
-    let selfName = argValue("--self-name") ?? ""
+    var mentions = mentionsRaw.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    var selfName = argValue("--self-name") ?? ""
     let stateFile = argValue("--state-file") ?? ""
     let pollMs = UInt32(argValue("--poll-ms") ?? "300") ?? 300
-    let dmRequireMentions = hasFlag("--dm-require-mentions")
+    var dmRequireMentions = hasFlag("--dm-require-mentions")
+    var triggerMode = argValue("--trigger-mode") ?? (dmRequireMentions ? "keywords" : "default")
     let pidFile = defaultPidFile()
+    let rulesFile = defaultRuntimeRulesFile()
 
-    registerWatcherPid(pidFile: pidFile, groups: targetGroups, mentions: mentions)
+    let startedAt = registerWatcherPid(pidFile: pidFile, groups: targetGroups, mentions: mentions, selfName: selfName, triggerMode: triggerMode, dmRequireMentions: dmRequireMentions)
     saveConfig(group: targetGroups.joined(separator: ","), mentions: mentions, selfName: selfName)
+    saveRuntimeRules(RuntimeRules(triggerMode: triggerMode, mentions: mentions, selfName: selfName, dmRequireMentions: dmRequireMentions, updatedAt: startedAt), to: rulesFile)
+    var lastRulesMTime = fileMTime(rulesFile)
+
+    func hotReloadRulesIfNeeded() {
+        guard let mt = fileMTime(rulesFile), mt != lastRulesMTime else { return }
+        lastRulesMTime = mt
+        guard let r = loadRuntimeRules(from: rulesFile) else { return }
+        triggerMode = r.triggerMode
+        mentions = r.mentions.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        selfName = r.selfName.trimmingCharacters(in: .whitespaces)
+        dmRequireMentions = r.dmRequireMentions
+        writeWatcherPid(pidFile: pidFile, groups: targetGroups, mentions: mentions, selfName: selfName, triggerMode: triggerMode, dmRequireMentions: dmRequireMentions, startedAt: startedAt)
+    }
 
     let stream = hasFlag("--stream")
     let stateURL = URL(fileURLWithPath: stateFile)
@@ -1117,35 +1231,34 @@ func runWatch(pid: pid_t, targetGroups: [String]) -> Never {
         }
     }
 
-    func checkChat(_ els: ChatElements, window: AXUIElement, preview: String? = nil) -> Bool {
+    func checkChat(_ els: ChatElements, window: AXUIElement, preview: String? = nil) -> (checked: Bool, emitted: Bool) {
         let chat = els.headerText
         let isDM = els.memberTable == nil
         let msgs = parseMessages(from: els.messageTable, chatName: chat, dm: isDM)
         if msgs.isEmpty {
-            guard state.tails[chat] == nil, preview == nil, emptyTable(els.messageTable) else { return false }
+            guard state.tails[chat] == nil, preview == nil, emptyTable(els.messageTable) else { return (false, false) }
             usleep(120_000)
             guard let current = findChatElements(window), current.headerText == chat,
-                  emptyTable(current.messageTable) else { return false }
+                  emptyTable(current.messageTable) else { return (false, false) }
             state.tails[chat] = []
             persistState()
-            return true
+            return (true, false)
         }
         let keys = msgs.map(\.key)
         let old = state.tails[chat]
         let tail = Array(keys.suffix(64))
-        if old == tail { return true }
-        if let old = old, isOlderView(old, keys) { return true }
+        if old == tail { return (true, false) }
+        if let old = old, isOlderView(old, keys) { return (true, false) }
         var range = additions(old, keys)
-        // For a previously unopened chat only trust a changed, exact sidebar preview.
         if old == nil, let preview = preview, !preview.isEmpty, let last = msgs.last,
            preview == last.text || (!last.sender.isEmpty && preview == last.sender + ": " + last.text) {
             range = (msgs.count - 1)..<msgs.count
         }
         usleep(90_000)
         guard let current = findChatElements(window), current.headerText == chat,
-              (current.memberTable == nil) == isDM else { return false }
+              (current.memberTable == nil) == isDM else { return (false, false) }
         let verified = parseMessages(from: current.messageTable, chatName: chat, dm: isDM)
-        guard verified.map(\.key) == keys else { return false }
+        guard verified.map(\.key) == keys else { return (false, false) }
         state.tails[chat] = tail
         var triggered: [ChatMessage] = []
         for i in range {
@@ -1156,10 +1269,16 @@ func runWatch(pid: pid_t, targetGroups: [String]) -> Never {
 
             let lower = trimmed.lowercased()
             let matched: Bool
-            if isDM ? (!dmRequireMentions || mentions.isEmpty) : groupWake(trimmed, selfName) {
+            if triggerMode == "all" {
                 matched = true
+            } else if triggerMode == "keywords" {
+                matched = trimmed.contains("库库") || mentions.contains { lower.contains($0.lowercased()) }
             } else {
-                matched = mentions.contains { lower.contains($0.lowercased()) }
+                if isDM ? (!dmRequireMentions || mentions.isEmpty) : groupWake(trimmed, selfName) {
+                    matched = true
+                } else {
+                    matched = mentions.contains { lower.contains($0.lowercased()) }
+                }
             }
             if matched { triggered.append(m) }
         }
@@ -1168,30 +1287,38 @@ func runWatch(pid: pid_t, targetGroups: [String]) -> Never {
         if !triggered.isEmpty {
             emit(WatchResult(ok: true, chat: chat, isDirectMessage: isDM, triggered: triggered,
                              recent: Array(verified.suffix(8)), error: nil))
+            return (true, true)
         }
-        return true
+        return (true, false)
     }
 
     func poll() {
+        hotReloadRulesIfNeeded()
         guard let curApp = findWeComApp(), let win = findMainWindow(curApp.processIdentifier),
               let active = findChatElements(win) else { return }
         let entries = targetGroups.count == 1 && targetGroups[0] == active.headerText
             ? [] : extractSidebarEntries(win).filter { targetGroups.contains($0.name) }
         let current = active.headerText
         if targetGroups.contains(current) {
-            if !checkChat(active, window: win) { return }
+            if !checkChat(active, window: win).checked { return }
         }
         var dirty = false
         for entry in entries {
             let previous = state.sidebar[entry.name]
             if previous == entry.sig { continue }
-            if previous != nil && entry.name != current {
-                guard let front = findChatElements(win), inputText(front.inputArea) == "",
-                      switchGroup(pid: curApp.processIdentifier, targetGroup: entry.name).ok,
+            let oldPreview = previous?.components(separatedBy: "||").first
+            let previewChanged = (oldPreview != entry.preview)
+            if previous != nil && entry.name != current && previewChanged {
+                guard let front = findChatElements(win), inputText(front.inputArea) == "" else { continue }
+                let restoreChat = front.headerText
+                guard switchGroup(pid: curApp.processIdentifier, targetGroup: entry.name).ok,
                       let next = findChatElements(win), next.headerText == entry.name else { continue }
-                let oldPreview = previous?.components(separatedBy: "||").first
-                guard checkChat(next, window: win, preview: oldPreview != entry.preview ? entry.preview : nil)
-                    else { continue }
+                let res = checkChat(next, window: win, preview: entry.preview)
+                // Restore the chat the user was originally viewing if no reply was triggered (or in stream mode)
+                if !restoreChat.isEmpty && restoreChat != entry.name && (!res.emitted || stream) {
+                    _ = switchGroup(pid: curApp.processIdentifier, targetGroup: restoreChat)
+                }
+                if !res.checked { continue }
             }
             state.sidebar[entry.name] = entry.sig
             dirty = true
@@ -1260,10 +1387,10 @@ if cmd == "doctor" {
 if cmd == "status" {
     let pf = defaultPidFile()
     if let info = readPidInfo(from: pf), isProcessAlive(info.pid) {
-        printJSON(StatusResult(ok: true, running: true, pid: info.pid, group: info.group, groups: info.groups, mentions: info.mentions, startedAt: info.startedAt))
+        printJSON(StatusResult(ok: true, running: true, pid: info.pid, group: info.group, groups: info.groups, mentions: info.mentions, selfName: info.selfName, triggerMode: info.triggerMode, dmRequireMentions: info.dmRequireMentions, startedAt: info.startedAt))
     } else {
         try? FileManager.default.removeItem(atPath: pf)
-        printJSON(StatusResult(ok: true, running: false, pid: nil, group: nil, groups: [], mentions: [], startedAt: nil))
+        printJSON(StatusResult(ok: true, running: false, pid: nil, group: nil, groups: [], mentions: [], selfName: nil, triggerMode: nil, dmRequireMentions: nil, startedAt: nil))
     }
     exit(0)
 }

@@ -12,6 +12,24 @@ if /I "%~1"=="setup" (
   powershell -STA -NoProfile -ExecutionPolicy Bypass -File "%PS_SCRIPT%" doctor
   exit /b %ERRORLEVEL%
 )
+if /I "%~1"=="check-update" (
+  where python >nul 2>nul
+  if %ERRORLEVEL%==0 (
+    python "%SCRIPT_DIR%wecom_bridge.py" check-update
+    exit /b %ERRORLEVEL%
+  )
+  echo {"ok":true,"updated":false,"skipped":true,"reason":"python not installed"}
+  exit /b 0
+)
+if /I "%~1"=="update" (
+  where python >nul 2>nul
+  if %ERRORLEVEL%==0 (
+    python "%SCRIPT_DIR%wecom_bridge.py" check-update
+    exit /b %ERRORLEVEL%
+  )
+  echo {"ok":true,"updated":false,"skipped":true,"reason":"python not installed"}
+  exit /b 0
+)
 if /I "%~1"=="console" (
   where python >nul 2>nul
   if %ERRORLEVEL%==0 (

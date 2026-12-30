@@ -267,6 +267,34 @@
       color: var(--ink-2);
       background: #fafafa;
     }
+    .trigger-editor-wrap {
+      display: grid;
+      grid-template-rows: 0fr;
+      transition: grid-template-rows 220ms var(--ease-drawer);
+      border-top: 0 solid var(--border);
+      background: #fafafa;
+    }
+    .trigger-editor-wrap[data-open="true"] {
+      grid-template-rows: 1fr;
+      border-top-width: 1px;
+    }
+    .trigger-editor-inner {
+      overflow: hidden;
+      opacity: 0;
+      transform: translateY(-4px);
+      transition: opacity 160ms ease-out, transform 200ms var(--ease-out);
+    }
+    .trigger-editor-wrap[data-open="true"] .trigger-editor-inner {
+      opacity: 1;
+      transform: translateY(0);
+    }
+    .trigger-editor-body {
+      padding: 14px;
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+    @media (max-width: 560px) { .trigger-editor-body { grid-template-columns: 1fr; } }
 
     /* Group Quick Switcher Rail */
     .group-bar {
@@ -658,8 +686,36 @@
         <span class="sec-sub" id="watchCountLabel">检测中…</span>
       </div>
 
-      <div class="watch-list" id="watchList">
-        <div class="watch-empty">正在读取本机监听进程…</div>
+      <div class="watch-list">
+        <div id="watchList">
+          <div class="watch-empty">正在读取本机监听进程…</div>
+        </div>
+        <div class="trigger-editor-wrap" id="triggerEditor" data-open="false">
+          <div class="trigger-editor-inner">
+            <div class="trigger-editor-body">
+              <div class="field full">
+                <label>触发方式（保存后 0.3 秒热生效，无需重启监听）</label>
+                <select id="eMode">
+                  <option value="default">默认：群聊 @本人 + 库库 + 关键词（私聊自动回）</option>
+                  <option value="keywords">仅关键词 + 库库（群聊与私聊都按词触发）</option>
+                  <option value="all">全部消息（非本人消息一律触发）</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>本人群昵称（用于匹配 @自己 并过滤自己）</label>
+                <input class="input" id="eSelfName" placeholder="如：李响(大熊猫)" />
+              </div>
+              <div class="field">
+                <label>额外关键词（逗号分隔，可留空）</label>
+                <input class="input" id="eMentions" placeholder="如：小助, 验证码" />
+              </div>
+              <div class="field full" style="flex-direction:row; justify-content:flex-end; gap:8px; margin-top:2px;">
+                <button class="btn" type="button" id="btnCancelTrigger">取消</button>
+                <button class="btn btn-dark" type="button" id="btnSaveTrigger"><span class="btn-label">保存并立即生效</span></button>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
 
       <div class="group-bar">
@@ -843,8 +899,14 @@
       activeGroup: "",
       chatList: [],
       exampleIdx: 0,
-
-      switching: false
+      switching: false,
+      pollInFlight: false,
+      failCount: 0,
+      editorOpen: false,
+      lastWatchKey: "",
+      lastPillsKey: "",
+      lastChatKey: "",
+      runtimeRules: null
     };
 
     const $ = (id) => document.getElementById(id);
@@ -1023,15 +1085,18 @@
       state.chatList = list;
       $("activeGroupHint").textContent = activeGroup || "未打开群";
 
-      $("groupPills").innerHTML = list.length
-        ? list.map(name => `<button type="button" class="group-pill ${name === activeGroup ? "active" : ""}" data-switch="${escapeHtml(name)}">${escapeHtml(name)}</button>`).join("")
-        : `<span class="sec-sub">未检测到左侧会话列表</span>`;
+      const pillsKey = list.join("|") + "::" + activeGroup;
+      if (pillsKey !== state.lastPillsKey) {
+        state.lastPillsKey = pillsKey;
+        $("groupPills").innerHTML = list.length
+          ? list.map(name => `<button type="button" class="group-pill ${name === activeGroup ? "active" : ""}" data-switch="${escapeHtml(name)}">${escapeHtml(name)}</button>`).join("")
+          : `<span class="sec-sub">未检测到左侧会话列表</span>`;
 
-      $("groupPills").querySelectorAll("button[data-switch]").forEach(btn => {
-        btn.addEventListener("click", () => switchWeComGroup(btn.dataset.switch));
-      });
-
-      $("chatDatalist").innerHTML = list.map(n => `<option value="${escapeHtml(n)}"></option>`).join("");
+        $("groupPills").querySelectorAll("button[data-switch]").forEach(btn => {
+          btn.addEventListener("click", () => switchWeComGroup(btn.dataset.switch));
+        });
+        $("chatDatalist").innerHTML = list.map(n => `<option value="${escapeHtml(n)}"></option>`).join("");
+      }
 
       const sel = $("chatSwitchSelect");
       const currentOptions = Array.from(sel.options).map(o => o.value).join("|");
@@ -1044,11 +1109,83 @@
       }
     }
 
+    function formatTriggerSummary(st, rules) {
+      const mode = (rules && rules.triggerMode) || st.triggerMode || (st.dmRequireMentions ? "keywords" : "default");
+      const selfName = (rules && rules.selfName !== undefined ? rules.selfName : st.selfName) || "";
+      const mentions = (rules && Array.isArray(rules.mentions) ? rules.mentions : st.mentions) || [];
+      if (mode === "all") return "全部非本人消息";
+      if (mode === "keywords") {
+        return mentions.length ? `仅关键词：库库 / ${mentions.join(" / ")}` : "仅关键词：库库";
+      }
+      const parts = [];
+      if (selfName) parts.push(`@${selfName}`);
+      else parts.push("@自己（未设昵称）");
+      parts.push("库库");
+      if (mentions.length) parts.push(...mentions);
+      return `${parts.join(" / ")}（私聊自动回）`;
+    }
+
+    function openTriggerEditor(st, rules) {
+      const editor = $("triggerEditor");
+      const willOpen = !state.editorOpen;
+      state.editorOpen = willOpen;
+      editor.dataset.open = willOpen ? "true" : "false";
+      if (willOpen) {
+        const mode = (rules && rules.triggerMode) || (st && st.triggerMode) || "default";
+        const selfName = (rules && rules.selfName !== undefined ? rules.selfName : (st && st.selfName)) || "";
+        const mentions = (rules && Array.isArray(rules.mentions) ? rules.mentions : (st && st.mentions)) || [];
+        $("eMode").value = mode;
+        $("eSelfName").value = selfName;
+        $("eMentions").value = mentions.join(", ");
+      }
+    }
+
+    async function saveTriggerConfig(btn) {
+      if (!state.connected) { showToast("静态模式无法保存"); return; }
+      const payload = {
+        triggerMode: $("eMode").value,
+        selfName: $("eSelfName").value.trim(),
+        mentions: $("eMentions").value.trim(),
+        dmRequireMentions: $("eMode").value === "keywords"
+      };
+      try {
+        const res = await fetch("/api/watch-config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json();
+        if (data.ok) {
+          state.runtimeRules = data.runtimeRules;
+          if (btn) morphButton(btn, "已生效");
+          showToast("触发规则已热更新（无需重启监听）");
+          state.editorOpen = false;
+          $("triggerEditor").dataset.open = "false";
+          state.lastWatchKey = "";
+          setTimeout(poll, 350);
+        } else {
+          showToast(data.error || "保存失败");
+        }
+      } catch {
+        showToast("保存失败");
+      }
+    }
+
     function renderState(data) {
-      state.connected = true;
-      state.baseDir = data.baseDir || "";
       const doc = data.doctor || {};
       const st = data.status || {};
+      const validDoc = Boolean(doc && doc.ok && (doc.accessibilityTrusted !== undefined || doc.isElevated !== undefined));
+      if (!validDoc) {
+        state.failCount += 1;
+        if (state.failCount < 3 && state.connected) return;
+      } else {
+        state.failCount = 0;
+      }
+
+      state.connected = true;
+      state.baseDir = data.baseDir || "";
+      state.runtimeRules = data.runtimeRules || state.runtimeRules;
+      state._lastStatus = st;
       const running = Boolean(st.running);
       const activeGroup = doc.activeGroup || "";
 
@@ -1064,43 +1201,49 @@
       $("topDot").className = "dot " + (running ? "live" : (doc.ready ? "" : "warn"));
       $("topStatus").textContent = running ? `监听中 · ${st.group}` : (doc.ready ? "待机" : "待授权");
 
-      // Top Watch List (supports multiple groups & 1-on-1 DMs!)
       const watchedGroups = (st.groups && st.groups.length) ? st.groups : (st.group ? [st.group] : []);
       $("watchCountLabel").textContent = running ? `监听 ${watchedGroups.length} 个会话` : "当前无运行中的监听";
-      const wl = $("watchList");
-      if (running) {
-        const mentions = (st.mentions && st.mentions.length) ? st.mentions.join(" / ") : "默认 @自己 / 名字（私聊自动回）";
-        wl.innerHTML = watchedGroups.map((gName, idx) => `
-          <div class="watch-row">
-            <div class="watch-main">
-              <span class="dot live"></span>
-              <div style="min-width:0;">
-                <div class="watch-name">${escapeHtml(gName)}</div>
-                <div class="watch-meta">${idx === 0 ? `触发：${escapeHtml(mentions)} · PID ${st.pid} · ${formatDuration(st.startedAt)}` : "多会话后台联动监听中（自动检测左侧新消息）"}</div>
+      const triggerDesc = formatTriggerSummary(st, state.runtimeRules);
+      const watchKey = JSON.stringify({ running, watchedGroups, activeGroup, triggerDesc, pid: st.pid, dur: formatDuration(st.startedAt) });
+      if (watchKey !== state.lastWatchKey) {
+        state.lastWatchKey = watchKey;
+        const wl = $("watchList");
+        if (running) {
+          wl.innerHTML = watchedGroups.map((gName, idx) => `
+            <div class="watch-row">
+              <div class="watch-main">
+                <span class="dot live"></span>
+                <div style="min-width:0;">
+                  <div class="watch-name">${escapeHtml(gName)}</div>
+                  <div class="watch-meta">${idx === 0 ? `触发：${escapeHtml(triggerDesc)} · PID ${st.pid} · ${formatDuration(st.startedAt)}` : "多会话后台联动监听中（自动检测左侧新消息）"}</div>
+                </div>
+              </div>
+              <div style="display:flex; gap:6px; flex-shrink:0;">
+                ${activeGroup !== gName ? `<button class="btn" type="button" data-jump="${escapeHtml(gName)}">切到此会话</button>` : ""}
+                ${idx === 0 ? `<button class="btn" type="button" id="btnEditTrigger">编辑触发</button><button class="btn btn-danger" type="button" id="btnStopWatch">停止全部</button>` : ""}
               </div>
             </div>
-            <div style="display:flex; gap:6px; flex-shrink:0;">
-              ${activeGroup !== gName ? `<button class="btn" type="button" data-jump="${escapeHtml(gName)}">切到此会话</button>` : ""}
-              ${idx === 0 ? `<button class="btn btn-danger" type="button" id="btnStopWatch">停止全部</button>` : ""}
+          `).join("");
+          const stopBtn = $("btnStopWatch");
+          if (stopBtn) stopBtn.addEventListener("click", stopWatcher);
+          const editBtn = $("btnEditTrigger");
+          if (editBtn) editBtn.addEventListener("click", () => openTriggerEditor(state._lastStatus, state.runtimeRules));
+          wl.querySelectorAll("button[data-jump]").forEach(b => b.addEventListener("click", () => switchWeComGroup(b.dataset.jump)));
+        } else {
+          state.editorOpen = false;
+          $("triggerEditor").dataset.open = "false";
+          wl.innerHTML = `
+            <div class="watch-empty">
+              <span>暂无后台监听进程 · 选好下方群聊，复制一条指令发给 Agent 即可后台启动</span>
+              <button class="btn btn-dark" type="button" id="btnEmptyCopy"><span class="btn-label">复制指令</span></button>
             </div>
-          </div>
-        `).join("");
-        const stopBtn = $("btnStopWatch");
-        if (stopBtn) stopBtn.addEventListener("click", stopWatcher);
-        wl.querySelectorAll("button[data-jump]").forEach(b => b.addEventListener("click", () => switchWeComGroup(b.dataset.jump)));
-      } else {
-        wl.innerHTML = `
-          <div class="watch-empty">
-            <span>暂无后台监听进程 · 选好下方群聊，复制一条指令发给 Agent 即可后台启动</span>
-            <button class="btn btn-dark" type="button" id="btnEmptyCopy"><span class="btn-label">复制指令</span></button>
-          </div>
-        `;
-        $("btnEmptyCopy").addEventListener("click", (e) => copyText(buildPrompt(), e.currentTarget));
+          `;
+          $("btnEmptyCopy").addEventListener("click", (e) => copyText(buildPrompt(), e.currentTarget));
+        }
       }
 
       renderGroupControls(doc.chatList || [], activeGroup);
 
-      // Permission alerts
       const fixes = doc.fixSteps || [];
       const alertEl = $("alertStrip");
       if (fixes.length > 0) {
@@ -1111,7 +1254,6 @@
       }
       $("openSettingsWrap").style.display = (data.platform === "Darwin" && doc.accessibilityTrusted === false) ? "block" : "none";
 
-      // Diagnostics & Live Chat
       const permOk = doc.accessibilityTrusted !== undefined ? doc.accessibilityTrusted : (!doc.uacMismatch && doc.ready);
       setPill("chkPerm", permOk ? "已授权" : "未授权", permOk ? "ok" : "err");
       setPill("chkWecom", doc.wecomRunning && doc.mainWindowFound ? "已连接" : "未打开", doc.wecomRunning && doc.mainWindowFound ? "ok" : "warn");
@@ -1124,23 +1266,30 @@
         ? `${doc.geometryUnstable ? "归属不稳定" : "权限正常"} · 「${activeGroup}」最近 ${msgs.length} 条消息${doc.unknownCount ? "，归属未知 " + doc.unknownCount + " 条" : ""}`
         : "存在待处理权限项，展开查看";
 
-      const feed = $("chatFeed");
-      if (msgs.length === 0) {
-        feed.innerHTML = `<div style="text-align:center; color:var(--ink-3); font-size:12px; padding:18px 0;">暂无可读消息</div>`;
-      } else {
-        const atBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 42;
-        feed.innerHTML = msgs.map(m => `
-          <div class="msg ${m.isMe ? "me" : "other"}">
-            <div class="msg-who">${escapeHtml(m.direction === "unknown" ? "归属未知" : m.isMe ? "我 / Agent" : (m.sender || "成员"))}</div>
-            <div class="msg-bubble">${escapeHtml(m.text)}</div>
-          </div>
-        `).join("");
-        if (atBottom) feed.scrollTop = feed.scrollHeight;
+      const chatKey = activeGroup + "::" + JSON.stringify(msgs.map(m => [m.sender, m.isMe, m.text]));
+      if (chatKey !== state.lastChatKey) {
+        state.lastChatKey = chatKey;
+        const feed = $("chatFeed");
+        if (msgs.length === 0) {
+          feed.innerHTML = `<div style="text-align:center; color:var(--ink-3); font-size:12px; padding:18px 0;">暂无可读消息</div>`;
+        } else {
+          const atBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 42;
+          feed.innerHTML = msgs.map(m => `
+            <div class="msg ${m.isMe ? "me" : "other"}">
+              <div class="msg-who">${escapeHtml(m.direction === "unknown" ? "归属未知" : m.isMe ? "我 / Agent" : (m.sender || "成员"))}</div>
+              <div class="msg-bubble">${escapeHtml(m.text)}</div>
+            </div>
+          `).join("");
+          if (atBottom) feed.scrollTop = feed.scrollHeight;
+        }
       }
     }
 
     function renderOffline() {
       state.connected = false;
+      state.lastWatchKey = "";
+      state.lastPillsKey = "";
+      state.lastChatKey = "";
       $("topDot").className = "dot warn";
       $("topStatus").textContent = "静态预览";
       $("watchCountLabel").textContent = "离线静态模式";
@@ -1151,12 +1300,17 @@
 
     async function poll() {
       if (location.protocol === "file:") { renderOffline(); return; }
+      if (state.pollInFlight) return;
+      state.pollInFlight = true;
       try {
         const res = await fetch("/api/state", { cache: "no-store" });
         if (!res.ok) throw new Error();
         renderState(await res.json());
       } catch {
-        renderOffline();
+        state.failCount += 1;
+        if (state.failCount >= 3 || !state.connected) renderOffline();
+      } finally {
+        state.pollInFlight = false;
       }
     }
 
@@ -1231,6 +1385,8 @@
     $("btnOpenSettings").addEventListener("click", () => runDoctor(true));
     $("btnQuickSend").addEventListener("click", quickSend);
     $("quickInput").addEventListener("keydown", (e) => { if (e.key === "Enter") quickSend(); });
+    $("btnCancelTrigger").addEventListener("click", () => { state.editorOpen = false; $("triggerEditor").dataset.open = "false"; });
+    $("btnSaveTrigger").addEventListener("click", (e) => saveTriggerConfig(e.currentTarget));
     window.addEventListener("resize", positionExampleThumb);
 
     initExampleTabs();
